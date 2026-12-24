@@ -214,6 +214,10 @@ impl Workspace {
     /// navigate), beside every other open window's (`session.rs`). Skipped until settings are
     /// loaded and the startup switch is done, so the previous session is not overwritten.
     pub(super) fn save_session_if_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if crate::file_dialog::is_active(cx) {
+            return;
+        }
         if self.startup != Startup::Done || !SettingsStore::global(cx).read(cx).loaded {
             return;
         }
@@ -254,6 +258,10 @@ impl Workspace {
     /// with the session (`session_state.rs`). It notifies no view, so nothing waits for the move
     /// to settle.
     pub(super) fn remember_bounds(window: &Window, cx: &mut App) {
+        #[cfg(windows)]
+        if crate::file_dialog::is_active(cx) {
+            return;
+        }
         let mut place = window_place(window);
         let id = window.window_handle().window_id();
         SettingsStore::global(cx).read(cx).state.change(|st| {

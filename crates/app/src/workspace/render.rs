@@ -96,8 +96,14 @@ impl Render for Workspace {
         self.keys_follow_content(window, cx);
         self.run_kept_searches(cx);
         let questions = self.render_covered_questions(window, cx);
-        Self::whats_new_on_startup(window, cx);
-        Self::welcome_on_startup(window, cx);
+        #[cfg(windows)]
+        let dialog_active = crate::file_dialog::is_active(cx);
+        #[cfg(not(windows))]
+        let dialog_active = false;
+        if !dialog_active {
+            Self::whats_new_on_startup(window, cx);
+            Self::welcome_on_startup(window, cx);
+        }
         self.sync_shown_workspace(window, cx);
         self.save_session_if_changed(window, cx);
         self.refresh_compare(cx);

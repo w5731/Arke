@@ -842,6 +842,11 @@ impl Explorer {
     /// [`Self::open_file`] for a file that isn't in the folder shown, which has no view order to
     /// step in: a recent file on Home, a favorite file in the sidebar (#348).
     pub(crate) fn open_file_elsewhere(&self, path: PathBuf, cx: &mut App) {
+        #[cfg(windows)]
+        if crate::file_dialog::is_active(cx) {
+            crate::file_dialog::submit_from_list(vec![path], cx);
+            return;
+        }
         self.open_file_sorted(path, None, cx);
     }
 
@@ -908,6 +913,11 @@ impl Explorer {
     /// window. Shortcuts open one by one (one to a folder opens it in Arke). A single file
     /// takes [`Self::open_file`]'s way.
     pub(in crate::explorer) fn open_files(&self, mut paths: Vec<PathBuf>, cx: &mut App) {
+        #[cfg(windows)]
+        if crate::file_dialog::is_active(cx) {
+            crate::file_dialog::submit_from_list(paths, cx);
+            return;
+        }
         if paths.len() < 2 {
             if let Some(path) = paths.pop() {
                 self.open_file(path, cx);

@@ -145,7 +145,7 @@ impl Explorer {
         )
     }
 
-    pub(in crate::explorer) fn menu_targets(&self) -> Vec<(PathBuf, bool)> {
+    pub(crate) fn menu_targets(&self) -> Vec<(PathBuf, bool)> {
         if self.search.mode {
             return self.selected_hit_items();
         }

@@ -299,27 +299,19 @@ pub(crate) fn sync_from_explorer(explorer: &Entity<Explorer>, window: &Window, c
     else {
         return;
     };
-    let selected: Vec<PathBuf> = {
-        let ex = explorer.read(cx);
-        let Some(dir) = ex.current_path() else {
-            return;
-        };
-        let Some(view) = ex.view() else {
-            return;
-        };
-        ex.selection
-            .names()
-            .filter_map(|name| view.iter().find(|entry| entry.name == *name))
-            .filter(|entry| {
-                if mode == DialogMode::Folder {
-                    entry.is_dir_like()
-                } else {
-                    !entry.is_dir_like()
-                }
-            })
-            .map(|entry| dir.join(&*entry.name))
-            .collect()
-    };
+    let selected: Vec<PathBuf> = explorer
+        .read(cx)
+        .menu_targets()
+        .into_iter()
+        .filter(|(_, is_dir)| {
+            if mode == DialogMode::Folder {
+                *is_dir
+            } else {
+                !*is_dir
+            }
+        })
+        .map(|(path, _)| path)
+        .collect();
     if selected == last_selection {
         return;
     }
@@ -332,8 +324,9 @@ pub(crate) fn sync_from_explorer(explorer: &Entity<Explorer>, window: &Window, c
     }
 }
 
-/// Called from `Explorer::open_index` when double-clicking or pressing Enter on a file.
-pub(crate) fn submit_from_list(paths: Vec<PathBuf>, cx: &mut App) {
+/// Called from `Explorer::open_index` / `open_files` / `open_file_elsewhere` when double-clicking
+/// or pressing Enter on a file.
+pub(crate) fn submit_from_list(mut paths: Vec<PathBuf>, cx: &mut App) {
     let Some(mode) = cx.try_global::<DialogSession>().map(|s| s.request.mode) else {
         return;
     };
@@ -341,6 +334,9 @@ pub(crate) fn submit_from_list(paths: Vec<PathBuf>, cx: &mut App) {
         return;
     }
     let session = cx.global::<DialogSession>();
+    if !session.request.multi_select && paths.len() > 1 {
+        paths.truncate(1);
+    }
     let overwrite = mode == DialogMode::Save && session.request.overwrite_prompt;
     let file_type_index = (session.active_type as u32) + 1;
     if overwrite && let Some(first) = paths.first().filter(|p| p.exists()) {
@@ -360,18 +356,65 @@ pub(crate) fn submit_from_list(paths: Vec<PathBuf>, cx: &mut App) {
     );
 }
 
+fn confirm_folder(
+    dir: Option<PathBuf>,
+    typed: &str,
+    last_selection: &[PathBuf],
+    file_type_index: u32,
+    cx: &mut App,
+) {
+    let selected_dir = last_selection.first().cloned().filter(|p| p.is_dir());
+    let chosen = if typed.trim().is_empty() {
+        let Some(p) = selected_dir.or(dir) else {
+            return;
+        };
+        p
+    } else if let Some(selected) = selected_dir
+        .as_ref()
+        .filter(|_| typed.trim() == format_names(last_selection))
+    {
+        selected.clone()
+    } else {
+        let base = dir.unwrap_or_else(platform::paths::home);
+        parse_typed_paths(typed, &base, None, false)
+            .into_iter()
+            .next()
+            .unwrap_or(base)
+    };
+    if !chosen.is_dir() {
+        cx.global_mut::<DialogSession>().error_note =
+            Some(t!("dialog.folder_missing").into_owned());
+        return;
+    }
+    finish(
+        DialogReply::Selected {
+            paths: vec![chosen.to_string_lossy().into_owned()],
+            file_type_index,
+        },
+        cx,
+    );
+}
+
 /// Confirms the current filename box or selection when pressing the primary action button or Enter.
 pub(crate) fn confirm_current(explorer: &Entity<Explorer>, cx: &mut App) {
-    let Some(dir) = explorer.read(cx).current_path().map(Path::to_path_buf) else {
-        return;
-    };
-    let (mode, typed, default_ext, overwrite_prompt, file_must_exist, file_type_index, multi) = {
+    let dir = explorer.read(cx).current_path().map(Path::to_path_buf);
+    let (
+        mode,
+        typed,
+        last_selection,
+        default_ext,
+        overwrite_prompt,
+        file_must_exist,
+        file_type_index,
+        multi,
+    ) = {
         let Some(session) = cx.try_global::<DialogSession>() else {
             return;
         };
         (
             session.request.mode,
             session.input.read(cx).text().to_owned(),
+            session.last_selection.clone(),
             session.request.default_ext.clone(),
             session.request.overwrite_prompt,
             session.request.file_must_exist,
@@ -380,41 +423,23 @@ pub(crate) fn confirm_current(explorer: &Entity<Explorer>, cx: &mut App) {
         )
     };
     if mode == DialogMode::Folder {
-        let selected_dir = cx
-            .try_global::<DialogSession>()
-            .and_then(|s| s.last_selection.first().cloned())
-            .filter(|p| p.is_dir());
-        let chosen = if typed.trim().is_empty() {
-            selected_dir.unwrap_or(dir)
-        } else {
-            parse_typed_paths(&typed, &dir, None, false)
-                .into_iter()
-                .next()
-                .unwrap_or(dir)
-        };
-        if !chosen.is_dir() {
-            cx.global_mut::<DialogSession>().error_note =
-                Some(t!("dialog.folder_missing").into_owned());
-            return;
-        }
-        finish(
-            DialogReply::Selected {
-                paths: vec![chosen.to_string_lossy().into_owned()],
-                file_type_index,
-            },
-            cx,
-        );
+        confirm_folder(dir, &typed, &last_selection, file_type_index, cx);
         return;
     }
-    let mut paths = parse_typed_paths(
-        &typed,
-        &dir,
-        default_ext.as_deref(),
-        mode == DialogMode::Save,
-    );
-    if paths.is_empty() {
-        paths.clone_from(&cx.global::<DialogSession>().last_selection);
-    }
+    let mut paths = if !last_selection.is_empty()
+        && (typed.trim().is_empty() || typed.trim() == format_names(&last_selection))
+    {
+        last_selection
+    } else if let Some(dir) = dir {
+        parse_typed_paths(
+            &typed,
+            &dir,
+            default_ext.as_deref(),
+            mode == DialogMode::Save,
+        )
+    } else {
+        Vec::new()
+    };
     if paths.is_empty() {
         return;
     }
@@ -594,54 +619,65 @@ fn render_filter_picker(
                     }),
             )
             .when(menu_open, move |d| {
-                d.child(
-                    div()
-                        .id("dialog-filter-menu")
-                        .occlude()
-                        .absolute()
-                        .bottom(px(38.))
-                        .right_0()
-                        .w(px(320.))
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .p(theme::s_4())
-                        .rounded(theme::r_8())
-                        .bg(theme::overlay())
-                        .border_1()
-                        .border_color(theme::line())
-                        .shadow(theme::elev_float())
-                        .flex()
-                        .flex_col()
-                        .gap(theme::s_2())
-                        .children(list.into_iter().enumerate().map(|(ix, spec)| {
-                            let text = format_filter_label(&spec);
-                            let active = ix == active_type;
-                            let explorer_for_click = explorer.clone();
-                            div()
-                                .id(("dialog-filter-opt", ix))
-                                .w_full()
-                                .px(theme::s_8())
-                                .py(theme::s_6())
-                                .rounded(theme::r_row())
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(theme::fs_12())
-                                .text_color(theme::text())
-                                .when(active, |el| el.bg(theme::selection()))
-                                .hover(|s| s.bg(theme::wash()))
-                                .cursor_pointer()
-                                .child(text)
-                                .on_click(move |_, _, cx| {
-                                    let st = cx.global_mut::<DialogSession>();
-                                    st.active_type = ix;
-                                    st.menu_open = false;
-                                    explorer_for_click.update(cx, |_, cx| cx.notify());
-                                })
-                        })),
-                )
+                d.child(render_filter_menu(list, active_type, explorer))
             }),
     )
+}
+
+fn render_filter_menu(
+    list: Vec<FileTypeSpec>,
+    active_type: usize,
+    explorer: Entity<Explorer>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("dialog-filter-menu")
+        .occlude()
+        .on_mouse_down_out(|_, _, cx| {
+            if cx.has_global::<DialogSession>() {
+                cx.global_mut::<DialogSession>().menu_open = false;
+            }
+        })
+        .absolute()
+        .bottom(px(38.))
+        .right_0()
+        .w(px(320.))
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .p(theme::s_4())
+        .rounded(theme::r_8())
+        .bg(theme::overlay())
+        .border_1()
+        .border_color(theme::line())
+        .shadow(theme::elev_float())
+        .flex()
+        .flex_col()
+        .gap(theme::s_2())
+        .children(list.into_iter().enumerate().map(|(ix, spec)| {
+            let text = format_filter_label(&spec);
+            let active = ix == active_type;
+            let explorer_for_click = explorer.clone();
+            div()
+                .id(("dialog-filter-opt", ix))
+                .w_full()
+                .px(theme::s_8())
+                .py(theme::s_6())
+                .rounded(theme::r_row())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(theme::fs_12())
+                .text_color(theme::text())
+                .when(active, |el| el.bg(theme::selection()))
+                .hover(|s| s.bg(theme::wash()))
+                .cursor_pointer()
+                .child(text)
+                .on_click(move |_, _, cx| {
+                    let st = cx.global_mut::<DialogSession>();
+                    st.active_type = ix;
+                    st.menu_open = false;
+                    explorer_for_click.update(cx, |_, cx| cx.notify());
+                })
+        }))
 }
 
 fn render_dialog_footer(
@@ -827,11 +863,21 @@ fn render_overwrite_prompt(bar: AnyElement, path: &Path, active_type: usize) -> 
 }
 
 fn init_dialog_services(cx: &mut App) -> Services {
+    crate::follow_settings::start_type_names(cx);
+    platform::sys::sync_ui_settings(cx);
+    crate::components::set_snap_to_default(
+        cx,
+        crate::components::SnapToDefault {
+            enabled: platform::sys::snap_to_default_button,
+            move_to: platform::sys::move_cursor_to,
+        },
+    );
     let store = SettingsStore::init(crate::settings::default_path(), cx);
-    crate::search_history::SearchHistory::init(None, cx);
-    crate::saved_workspaces::WorkspaceStore::init(None, cx);
-    crate::shelf::ShelfStore::init(None, cx);
-    crate::tags::TagStore::init(None, None, cx);
+    crate::commands::init(&store, cx);
+    crate::folder_views::FolderViewStore::init(crate::folder_views::default_path(), cx);
+    crate::search_history::SearchHistory::init(crate::search_history::default_path(), cx);
+    crate::saved_workspaces::WorkspaceStore::init(crate::saved_workspaces::default_path(), cx);
+    crate::shelf::ShelfStore::init(crate::shelf::default_path(), cx);
     crate::follow_settings::follow_language_setting(&store, cx);
     let remotes = crate::remote_shell::start(&store, cx);
     let system: Arc<dyn crate::shell::Shell> = Arc::new(SystemShell);
@@ -839,10 +885,45 @@ fn init_dialog_services(cx: &mut App) -> Services {
     let files = arke_remote::RoutingFs::new(Arc::new(RealFs), Arc::clone(&remotes));
     let shell = crate::remote_shell::RemoteShell::new(system, Arc::clone(&remotes));
     let listed = Arc::clone(&archives);
-    Services {
+    let services = Services {
         fs: Arc::new(files.with_archives(listed)),
         shell: Arc::new(shell.with_archives(archives)),
         remotes,
+    };
+    let disk = (Arc::clone(&services.fs), Arc::clone(&services.shell));
+    crate::tags::TagStore::init(crate::tags::default_path(), Some(disk), cx);
+    crate::follow_settings::follow_drive_removals(cx, &services);
+    crate::recycle_bin::follow_bin_held(Arc::clone(&services.shell), Arc::clone(&services.fs), cx);
+    crate::global_search::GlobalSearch::init(
+        Arc::clone(&services.fs),
+        Arc::clone(&services.shell),
+        crate::global_search::Roots::LocalDrives,
+        crate::global_search::default_cache_path(),
+        cx,
+    );
+    crate::finish_first::init(services.clone(), cx);
+    services
+}
+
+fn dialog_window_options(title: String, cx: &App) -> WindowOptions {
+    let window_bounds =
+        WindowBounds::Windowed(Bounds::centered(None, size(px(1020.), px(660.)), cx));
+    WindowOptions {
+        window_bounds: Some(window_bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_decorations: Some(crate::chrome::DECORATIONS),
+        focus: true,
+        window_min_size: Some(min_window_size(None, cx)),
+        window_background: if theme::mica() {
+            gpui::WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        },
+        ..Default::default()
     }
 }
 
@@ -854,6 +935,7 @@ fn open_dialog_window(
     services: Services,
     cx: &mut App,
 ) {
+    let is_save = request.mode == DialogMode::Save;
     let initial_name = request.file_name.as_deref().map_or_default(|s| {
         Path::new(s)
             .file_name()
@@ -869,6 +951,7 @@ fn open_dialog_window(
         inp
     });
     let input_sub_entity = input.clone();
+    let input_focus_entity = input.clone();
     cx.set_global(DialogSession {
         request,
         active_type,
@@ -890,29 +973,12 @@ fn open_dialog_window(
         async {}
     })
     .detach();
-    let window_bounds =
-        WindowBounds::Windowed(Bounds::centered(None, size(px(1020.), px(660.)), cx));
-    let opened = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(window_bounds),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
-            window_decorations: Some(crate::chrome::DECORATIONS),
-            focus: true,
-            window_min_size: Some(min_window_size(None, cx)),
-            window_background: if theme::mica() {
-                gpui::WindowBackgroundAppearance::MicaBackdrop
-            } else {
-                gpui::WindowBackgroundAppearance::Opaque
-            },
-            ..Default::default()
-        },
-        move |window, cx| {
+    let opened = cx.open_window(dialog_window_options(title, cx), move |window, cx| {
+            if let Some(hwnd) = crate::shell::window_ref(window) {
+                platform::sys::label_app_window(hwnd);
+            }
             let ws = cx.new(|cx| {
-                Workspace::new(
+                let mut workspace = Workspace::new(
                     services,
                     initial_dir,
                     false,
@@ -921,7 +987,10 @@ fn open_dialog_window(
                     started_at,
                     window,
                     cx,
-                )
+                );
+                workspace.mark_opened_on_folder();
+                workspace.list_in_first_frame(cx);
+                workspace
             });
             let ws_obs = ws.clone();
             cx.observe_global::<DialogSession>(move |cx| {
@@ -945,11 +1014,20 @@ fn open_dialog_window(
                 },
             )
             .detach();
+            if is_save {
+                let focus_handle = input_focus_entity.read(cx).focus_handle(cx);
+                window.focus(&focus_handle, cx);
+            }
             ws
         },
     );
-    if opened.is_err() {
-        fallback_to_windows(cx);
+    match opened {
+        Ok(handle) => {
+            let _ = handle.update(cx, |_, window, _| {
+                crate::app_windows::bring_to_front(window, None);
+            });
+        }
+        Err(_) => fallback_to_windows(cx),
     }
 }
 
@@ -970,6 +1048,10 @@ pub(crate) fn run_cli() -> std::process::ExitCode {
     rust_i18n::set_locale(&platform::sys::ui_locale());
     theme::set_mica_available(use_mica());
     let initial_dir = initial_folder(&request);
+    arke_core::fs::mark_ui_thread();
+    arke_core::archive::set_free_space(platform::sys::free_space);
+    arke_core::fs::set_windows_share_check(platform::sys::is_windows_share);
+    let ahead = crate::explorer::ahead::ColdStart::begin(&initial_dir);
     let started_at = Instant::now();
     let title = request
         .title
@@ -984,9 +1066,23 @@ pub(crate) fn run_cli() -> std::process::ExitCode {
     app.run(move |cx| {
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         let services = init_dialog_services(cx);
-        crate::workspace::bind_keys(cx);
-        crate::explorer::bind_keys(cx);
+        if let Some(ahead) = &ahead {
+            ahead.hand_to(cx);
+        }
         open_dialog_window(request, initial_dir, title, started_at, services, cx);
+        crate::explorer::ahead::end(cx);
+        crate::child_hosts::prewarm_shell_host();
+        let settings = &SettingsStore::global(cx).read(cx).settings;
+        let own = crate::custom_commands::keys(&settings.commands).into_iter();
+        let mut pinned = settings.menu_pinned.clone();
+        pinned.extend(own.map(str::to_owned));
+        let _ = std::thread::Builder::new()
+            .name("menu-icons-load".into())
+            .spawn(move || {
+                crate::menu_pin_looks::load(&pinned);
+                crate::menu_rows::load();
+            });
+        cx.activate(true);
     });
     std::process::ExitCode::SUCCESS
 }
