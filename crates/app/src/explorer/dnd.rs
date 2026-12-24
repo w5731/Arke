@@ -417,6 +417,13 @@ pub(crate) struct DraggingOutside;
 // which redraws the drag card that reads it.
 impl gpui::Global for DraggingOutside {}
 
+/// Windows OLE drag is running while the pointer is still over Arke's window (`stay_in_ole`), so
+/// the in-app drag card stays visible while `report` still returns exact OLE drop effects.
+pub(crate) struct DraggingInOle;
+
+// Not observed: set and removed with a `window.refresh()` alongside the modal OLE drag loop.
+impl gpui::Global for DraggingInOle {}
+
 static DRAG_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The current drag was started with the right button: dropping asks what to do.
@@ -1020,7 +1027,7 @@ fn report<T: 'static>(
     let pos = e.event.position;
     let shows_effect = shows_ole_effect(
         TypeId::of::<T>() == TypeId::of::<ExternalPaths>(),
-        cx.has_global::<DraggingOutside>(),
+        cx.has_global::<DraggingOutside>() || cx.has_global::<DraggingInOle>(),
     );
     let hover = cx.default_global::<DropHover>();
     if hover.at != pos {

@@ -939,6 +939,11 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   before the app hears that it is no longer the active one, and asked for its bounds then,
   upstream answered with an empty rectangle, which Arke saved as the window's place (#1754).
   Test: `a_destroyed_window_keeps_its_last_placement`.
+- `src/window.rs` `HIDE_DROP_IMAGE`, `set_hide_drop_image`, `WindowsDragDropHandler`
+  (`DragEnter`, `DragOver`, `DragLeave`, `Drop`) and `src/gpui_windows.rs` export: lets Windows'
+  modal OLE drag hide its own drag image via `IDropTargetHelper::Show(false)` while over Arke's
+  window so Arke's rich drag card shows instead without overlapping, and shows it again on
+  `DragLeave`/`Drop` (and resets when `ModalDragGuard` drops).
 
 ## accesskit_windows 0.34.0
 

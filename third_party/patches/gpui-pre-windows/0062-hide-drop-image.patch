@@ -1,0 +1,83 @@
+Arke: allow hiding Windows' OLE drag image while an own immediate OLE drag is over Arke's window (`set_hide_drop_image`), so Arke's rich drag card shows instead without overlapping and Windows' drag image reappears on `DragLeave`/`Drop`.
+
+diff --git a/src/gpui_windows.rs b/src/gpui_windows.rs
+index 1e3b44e99cf795e2738dd91fb57b93a17aff221e..5cf54b729473a787a453040de21c79e6201aab67 100644
+--- a/src/gpui_windows.rs
++++ b/src/gpui_windows.rs
+@@ -70,7 +70,7 @@ pub use virtual_drop::{
+ // Arke: menus in popup windows (see `WindowKind::AnchoredPopup` in `window.rs`).
+ pub use window::{set_popup_hit_area, set_popup_mouse_passthrough};
+ // Arke: Windows' modal drag loop runs inside event dispatch (see `begin_modal_drag`).
+-pub use window::{ModalDragGuard, begin_modal_drag};
++pub use window::{ModalDragGuard, begin_modal_drag, set_hide_drop_image};
+ // Arke: for a task that handles messages itself while it waits.
+ pub use dispatcher::run_tasks_in_nested_loop;
+ // Arke: the integration API's `WM_COPYDATA` channel and window classes (see `window.rs`), and
+diff --git a/src/window.rs b/src/window.rs
+index 874f96bad174866fcfd12e442c78bc158a76c053..b26fd68d1e38c2a2d88a84811618a5b68cb5d1bd 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1724,6 +1724,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+                 .drop_target_helper
+                 .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
+                 .log_err();
++            if HIDE_DROP_IMAGE.with(Cell::get) {
++                self.0.drop_target_helper.Show(false).log_err();
++            }
+         }
+         Ok(())
+     }
+@@ -1761,6 +1764,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+                 .drop_target_helper
+                 .DragOver(&screen_position, *pdweffect)
+                 .log_err();
++            if HIDE_DROP_IMAGE.with(Cell::get) {
++                self.0.drop_target_helper.Show(false).log_err();
++            }
+         }
+ 
+         Ok(())
+@@ -1769,6 +1775,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+     fn DragLeave(&self) -> windows::core::Result<()> {
+         let _busy = crate::ui_activity::event(&crate::ui_activity::DRAG_LEAVE);
+         unsafe {
++            if HIDE_DROP_IMAGE.with(Cell::get) {
++                self.0.drop_target_helper.Show(true).log_err();
++            }
+             self.0.drop_target_helper.DragLeave().log_err();
+         }
+         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
+@@ -1800,6 +1809,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+                 .drop_target_helper
+                 .Drop(idata_obj, &cursor_position, *pdweffect)
+                 .log_err();
++            if HIDE_DROP_IMAGE.with(Cell::get) {
++                self.0.drop_target_helper.Show(true).log_err();
++            }
+             ScreenToClient(self.0.hwnd, &mut cursor_position)
+                 .ok()
+                 .log_err();
+@@ -2355,6 +2367,15 @@ impl SurfaceRelease {
+ thread_local! {
+     /// Arke: an OLE drag started from inside GPUI's event dispatch is running on this thread.
+     static IN_MODAL_DRAG: Cell<bool> = const { Cell::new(false) };
++    /// Arke: hide Windows' drag image while an own immediate OLE drag is over Arke's window so
++    /// Arke's rich drag card shows instead without overlapping.
++    static HIDE_DROP_IMAGE: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Arke: hides or shows Windows' OLE drag image while over this process's windows. Reset when
++/// [`ModalDragGuard`] drops.
++pub fn set_hide_drop_image(hide: bool) {
++    HIDE_DROP_IMAGE.with(|flag| flag.set(hide));
+ }
+ 
+ /// Arke: marks this thread as running Windows' modal drag loop (`DoDragDrop`) until the guard is
+@@ -2383,6 +2404,7 @@ pub struct ModalDragGuard(());
+ impl Drop for ModalDragGuard {
+     fn drop(&mut self) {
+         IN_MODAL_DRAG.with(|d| d.set(false));
++        HIDE_DROP_IMAGE.with(|flag| flag.set(false));
+         crate::hold_button(false);
+     }
+ }

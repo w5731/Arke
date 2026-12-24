@@ -117,8 +117,8 @@ mod view;
 mod viewopts;
 
 pub(crate) use dnd::{
-    Added, DragPreview, DraggedFiles, DraggingOutside, DropPlace, Edges, FileDrag, Look,
-    PendingDragOut, PendingDrop, RecycledDrag, RightDrag, ScrollAxis, ShelfDrag, TakesDrops,
+    Added, DragPreview, DraggedFiles, DraggingInOle, DraggingOutside, DropPlace, Edges, FileDrag,
+    Look, PendingDragOut, PendingDrop, RecycledDrag, RightDrag, ScrollAxis, ShelfDrag, TakesDrops,
     clear_drop_hover, decide_other, drop_over, edge_scroller, end_list_drag, favorite_leaves_at,
     forget_shortcuts, hovered_at, in_drop_folder, keys_changed_mid_drag, landing, landing_on,
     list_drag_ended, new_drop_folder, report_nothing, stop_drag, told_highlight,

@@ -1842,6 +1842,10 @@ const NOT_DRAWN: &[(&str, &str)] = &[
         "set and removed with a window refresh (`Workspace`'s hand-off to Windows)",
     ),
     (
+        "explorer/dnd.rs DraggingInOle",
+        "set and removed with a window refresh alongside the immediate OLE drag loop",
+    ),
+    (
         "explorer/dnd.rs DropHover",
         "a drag; GPUI refreshes the window on every move of a drag",
     ),

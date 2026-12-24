@@ -1758,6 +1758,7 @@ impl Shell for WinShell {
         stay_in_ole: bool,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
         let _modal = modal_drag();
+        gpui_windows::set_hide_drop_image(stay_in_ole);
         fileops::drag_out(paths, offers, image, after_lost_press, stay_in_ole)
             .map(|outcome| match outcome {
                 Some(fileops::DragOutcome::Returned) => crate::shell::DragOutEnd::Returned,
@@ -1790,6 +1791,7 @@ impl Shell for WinShell {
         stay_in_ole: bool,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
         let _modal = modal_drag();
+        gpui_windows::set_hide_drop_image(stay_in_ole);
         fileops::drag_out_recycled(ids, image, after_lost_press, stay_in_ole)
             .map(|outcome| match outcome {
                 Some(fileops::DragOutcome::Returned) => crate::shell::DragOutEnd::Returned,

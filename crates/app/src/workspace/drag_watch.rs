@@ -319,9 +319,14 @@ fn hand_drag_to_windows(
                 }
             })
     };
-    // Keep Arke's drag alive (just hidden) so it can resume if the cursor comes back, or be
-    // restored by GPUI's `platform_owned_drag` when `stay_in_ole` keeps the drag in OLE.
-    cx.set_global(crate::explorer::DraggingOutside);
+    // Keep Arke's drag alive. When handing off outside the window, hide the in-app card; when
+    // starting OLE immediately inside Arke, keep the card visible (Windows' own drag image is
+    // hidden while over Arke and shown again on `DragLeave`).
+    if stay_in_ole {
+        cx.set_global(crate::explorer::DraggingInOle);
+    } else {
+        cx.set_global(crate::explorer::DraggingOutside);
+    }
     window.refresh();
     let shell = Arc::clone(shell);
     let handle = window.window_handle();
@@ -397,6 +402,9 @@ fn hand_drag_to_windows(
             }
             if cx.has_global::<crate::explorer::DraggingOutside>() {
                 cx.remove_global::<crate::explorer::DraggingOutside>();
+            }
+            if cx.has_global::<crate::explorer::DraggingInOle>() {
+                cx.remove_global::<crate::explorer::DraggingInOle>();
             }
             if !stay_in_ole
                 && matches!(end, Ok(crate::shell::DragOutEnd::Returned))
