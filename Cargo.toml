@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/formats",
     "crates/app",
+    "crates/dialog-proxy",
     "crates/indexd",
     "crates/lang",
     "crates/notes",

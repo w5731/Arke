@@ -6,6 +6,7 @@
 //! and the Windows code that needs the app. The rest of the Windows code is arke-platform's
 //! `windows` module, re-exported here so the app names it as before.
 
+pub(crate) mod dialog_handler;
 pub(crate) mod exe_follow;
 pub(crate) mod folder_com;
 pub(crate) mod folder_continue;
@@ -726,6 +727,7 @@ pub(crate) fn run_helper(args: &[String]) -> Option<std::process::ExitCode> {
             Some(std::process::ExitCode::SUCCESS)
         }
         Some(folder_com::CHECK_ARG) => Some(folder_com::check_cli()),
+        Some(dialog_handler::RESTORE_ARG) => Some(dialog_handler::restore_cli()),
         _ => None,
     }
 }

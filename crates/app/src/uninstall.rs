@@ -587,6 +587,7 @@ fn run_step(step: &Step, exe: &Path) -> Outcome {
             }
         }
         Step::RestoreFolderHandler { settings } => {
+            let _ = crate::platform::windows::dialog_handler::restore_cli();
             if let Err(err) = crate::platform::windows::folder_handler::restore_folder_handler() {
                 return Outcome::Failed(err.to_string());
             }

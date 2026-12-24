@@ -417,6 +417,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arke-dialog-proxy"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "arke-formats"
 version = "0.0.0"
 dependencies = [

@@ -1107,6 +1107,14 @@ impl RowFold {
     }
 }
 
+/// Cached wildcard filter state for `arke.exe --dialog`.
+#[cfg(windows)]
+pub(super) struct DialogFilter {
+    pub(super) pattern: String,
+    pub(super) source: Option<Arc<Vec<Entry>>>,
+    pub(super) entries: Arc<Vec<Entry>>,
+}
+
 pub(crate) struct Explorer {
     pub(crate) services: Services,
     events_tx: flume::Sender<AppEvent>,
@@ -1153,6 +1161,9 @@ pub(crate) struct Explorer {
     /// What the list's order was made with and the sort running now (`ensure_sorted`).
     resort: Resort,
     hidden_count: usize,
+    /// Optional wildcard filter active in `arke.exe --dialog` mode (`pattern`, cached result).
+    #[cfg(windows)]
+    dialog_filter: Option<DialogFilter>,
     pub(crate) selection: Selection,
     /// Cursor index in the displayed list (cache of `selection.cursor()`).
     pub(crate) cursor: Option<usize>,
@@ -1648,6 +1659,8 @@ impl Explorer {
             sections: groups::Sections::new(),
             resort: Resort::default(),
             hidden_count: 0,
+            #[cfg(windows)]
+            dialog_filter: None,
             selection: Selection::default(),
             cursor: None,
             scroll_to_cursor: None,

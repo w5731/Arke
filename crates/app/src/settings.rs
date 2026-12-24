@@ -1276,6 +1276,9 @@ pub(crate) struct Settings {
     /// With `open_folders_in_arke`, Win+E and File Explorer started from the taskbar or Start
     /// (the same verb) open Arke too. Off: File Explorer started on purpose stays File Explorer.
     pub(crate) win_e_opens_arke: bool,
+    /// Opt-in per-user COM proxy (`arke_dialog.dll`) replacing Windows' Open/Save dialogs in
+    /// other programs with Arke's picker window.
+    pub(crate) replace_file_dialogs: bool,
     /// Start Windows' modal OLE drag loop immediately when dragging files in Arke (instead of
     /// waiting until the cursor leaves the window), so system-wide drag listeners and floating
     /// drop bars react right away.
@@ -1597,6 +1600,7 @@ impl Default for Settings {
             keep_running: true,
             open_folders_in_arke: false,
             win_e_opens_arke: false,
+            replace_file_dialogs: false,
             system_drag: true,
             single_window: true,
             nav_scope: NavScope::AcrossTabs,

@@ -104,3 +104,28 @@ pub(crate) enum DropEffect {
     /// Shortcuts to them are made.
     Link,
 }
+
+/// Watches the opt-in "Replace Windows Open/Save dialogs" setting (Windows only).
+pub(crate) fn follow_dialog_handler(
+    store: &gpui::Entity<crate::settings::SettingsStore>,
+    cx: &mut gpui::App,
+) {
+    #[cfg(windows)]
+    if let Some(handler) = windows::dialog_handler::Handler::real() {
+        windows::dialog_handler::follow_setting(store, handler, cx);
+    }
+    #[cfg(not(windows))]
+    let _ = (store, cx);
+}
+
+/// Whether `arke_dialog.dll` sits beside the current executable (Windows only).
+pub(crate) fn dialog_proxy_present() -> bool {
+    #[cfg(windows)]
+    {
+        windows::dialog_handler::proxy_dll_present()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}

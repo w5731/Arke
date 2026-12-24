@@ -290,6 +290,27 @@ pub(super) fn win_e(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement 
     ))
 }
 
+/// Opt-in per-user COM proxy replacing Windows' Open/Save file dialogs with Arke.
+pub(super) fn replace_file_dialogs(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    let available = crate::platform::dialog_proxy_present();
+    unless_portable(card(
+        Icon::WindowStart,
+        t!("settings.replace_file_dialogs"),
+        Some(if available {
+            t!("settings.replace_file_dialogs_desc")
+        } else {
+            t!("settings.replace_file_dialogs_missing")
+        }),
+        switch(
+            "replace-file-dialogs",
+            p.s.replace_file_dialogs && !crate::paths::is_portable() && available,
+            |st| {
+                st.replace_file_dialogs = !st.replace_file_dialogs;
+            },
+        ),
+    ))
+}
+
 /// Immediate system OLE drag on Windows so external floating drop bars react even while dragging
 /// inside Arke's window.
 pub(super) fn system_drag(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {

@@ -101,6 +101,8 @@ mod drive_looks;
 mod droppable;
 mod explorer;
 mod external;
+#[cfg(windows)]
+mod file_dialog;
 mod file_icons;
 mod finish_first;
 mod folder_icon;
@@ -283,6 +285,11 @@ pub fn run() -> std::process::ExitCode {
             }
         };
         return run_api_cli(json.trim());
+    }
+    // `arke.exe --dialog`: one-shot file/folder picker launched by `arke_dialog.dll`.
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some(file_dialog::ARG) {
+        return file_dialog::run_cli();
     }
     // The platform's own one-shot helpers (on Windows a Browse button's file dialog, and whether
     // the shell reaches Arke's folder-open COM class).
@@ -690,6 +697,7 @@ fn app_main(mut args: Args) {
         // or not; only the resident Arke decides whether the folder verbs call it.
         if bench.is_none() {
             platform::takeover::follow_registration(&store, resident, cx);
+            platform::follow_dialog_handler(&store, cx);
         }
         if bench.is_none() {
             follow_jump_list(&store, cx);

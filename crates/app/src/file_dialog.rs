@@ -1,0 +1,995 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
+//! `arke.exe --dialog`: hosts Arke's own full browser window as a file/folder Open or Save dialog
+//! for the per-user COM proxy (`arke_dialog.dll`).
+//!
+//! Reads one JSON [`DialogRequest`] line from stdin, opens a single standalone window reusing
+//! Arke's `Workspace` and `Explorer`, docks a themed dialog bar at the bottom, writes one JSON
+//! [`DialogReply`] line to stdout when confirmed/cancelled/fallback is chosen, and exits cleanly.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use arke_core::RealFs;
+use gpui::{
+    AnyElement, App, AppContext as _, Bounds, Entity, Focusable, MouseButton, QuitMode,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+};
+use gpui_platform::application;
+use rust_i18n::t;
+use serde::{Deserialize, Serialize};
+
+use crate::assets::Assets;
+use crate::components::{Button, ButtonSize, ButtonVariant};
+use crate::explorer::{Explorer, Services};
+use crate::platform::{self, SystemShell};
+use crate::settings::SettingsStore;
+use crate::text_input::{InputEvent, TextInput};
+use crate::theme::{self, UiFont as _};
+use crate::window_place::{min_window_size, use_mica};
+use crate::workspace::Workspace;
+
+/// CLI flag starting Arke in file dialog mode.
+pub(crate) const ARG: &str = "--dialog";
+
+/// Which kind of dialog the caller asked for (mirrors `arke_dialog::protocol::DialogMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DialogMode {
+    Open,
+    Save,
+    Folder,
+}
+
+/// One file type filter entry (mirrors `arke_dialog::protocol::FileTypeSpec`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileTypeSpec {
+    pub(crate) name: String,
+    pub(crate) pattern: String,
+}
+
+/// Request sent on stdin (mirrors `arke_dialog::protocol::DialogRequest`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors Win32 FILEOPENDIALOGOPTIONS flags"
+)]
+pub(crate) struct DialogRequest {
+    pub(crate) mode: DialogMode,
+    pub(crate) owner: Option<isize>,
+    pub(crate) title: Option<String>,
+    pub(crate) ok_label: Option<String>,
+    pub(crate) file_name_label: Option<String>,
+    pub(crate) folder: Option<String>,
+    pub(crate) default_folder: Option<String>,
+    pub(crate) file_name: Option<String>,
+    pub(crate) default_ext: Option<String>,
+    pub(crate) file_types: Vec<FileTypeSpec>,
+    pub(crate) file_type_index: u32,
+    pub(crate) multi_select: bool,
+    pub(crate) show_hidden: bool,
+    pub(crate) overwrite_prompt: bool,
+    pub(crate) file_must_exist: bool,
+    pub(crate) path_must_exist: bool,
+    pub(crate) create_prompt: bool,
+    pub(crate) force_filesystem: bool,
+    pub(crate) add_to_recent: bool,
+}
+
+/// Reply written to stdout (mirrors `arke_dialog::protocol::DialogReply`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum DialogReply {
+    Selected {
+        paths: Vec<String>,
+        file_type_index: u32,
+    },
+    Cancelled,
+    Fallback,
+}
+
+/// Active state for an `arke.exe --dialog` window.
+pub(crate) struct DialogSession {
+    pub(crate) request: DialogRequest,
+    active_type: usize,
+    input: Entity<TextInput>,
+    last_selection: Vec<PathBuf>,
+    menu_open: bool,
+    confirm_overwrite: Option<PathBuf>,
+    error_note: Option<String>,
+    replied: bool,
+}
+
+impl gpui::Global for DialogSession {}
+
+/// Whether this process is running as an `arke.exe --dialog` picker window.
+pub(crate) fn is_active(cx: &App) -> bool {
+    cx.has_global::<DialogSession>()
+}
+
+/// Writes one JSON reply line to stdout (at most once).
+fn emit_reply(reply: &DialogReply) {
+    if let Ok(line) = serde_json::to_string(reply) {
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+    }
+}
+
+/// Finishes the dialog session with `reply` and closes the process cleanly.
+fn finish(reply: DialogReply, cx: &mut App) {
+    let should_emit = if cx.has_global::<DialogSession>() {
+        let session = cx.global_mut::<DialogSession>();
+        if session.replied {
+            false
+        } else {
+            session.replied = true;
+            true
+        }
+    } else {
+        false
+    };
+    if should_emit {
+        emit_reply(&reply);
+    }
+    cx.quit();
+}
+
+/// Cancels the dialog if no reply was emitted yet.
+pub(crate) fn cancel(cx: &mut App) {
+    finish(DialogReply::Cancelled, cx);
+}
+
+/// Falls back to Windows' native dialog (`comdlg32.dll`).
+pub(crate) fn fallback_to_windows(cx: &mut App) {
+    finish(DialogReply::Fallback, cx);
+}
+
+/// Checks whether a file name matches a semicolon-separated wildcard pattern such as
+/// `*.wxml;*.wxss;*.js`. Folders are never filtered out by the caller.
+pub(crate) fn matches_filter(name: &str, pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let name_lower = name.to_ascii_lowercase();
+    for raw in trimmed.split(';') {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() || pat == "*" || pat == "*.*" {
+            return true;
+        }
+        if wildcard_match(&pat, &name_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((s_pi, s_ti)) = star {
+            pi = s_pi + 1;
+            let next_ti = s_ti + 1;
+            star = Some((s_pi, next_ti));
+            ti = next_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Active wildcard pattern of the dialog session, if filtering files.
+pub(crate) fn active_pattern(cx: &App) -> Option<&str> {
+    let session = cx.try_global::<DialogSession>()?;
+    if session.request.mode == DialogMode::Folder {
+        return None;
+    }
+    session
+        .request
+        .file_types
+        .get(session.active_type)
+        .map(|ft| ft.pattern.as_str())
+        .filter(|p| {
+            let trimmed = p.trim();
+            !trimmed.is_empty() && trimmed != "*" && trimmed != "*.*"
+        })
+}
+
+/// Formats selected file names for the filename input box.
+fn format_names(paths: &[PathBuf]) -> String {
+    match paths {
+        [] => String::new(),
+        [one] => one.file_name().map_or_else(
+            || one.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        ),
+        many => many
+            .iter()
+            .filter_map(|p| {
+                p.file_name()
+                    .map(|n| format!("\"{}\"", n.to_string_lossy()))
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// Parses the filename box text into one or more paths relative to `dir`.
+fn parse_typed_paths(
+    text: &str,
+    dir: &Path,
+    default_ext: Option<&str>,
+    is_save: bool,
+) -> Vec<PathBuf> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let tokens: Vec<String> = if trimmed.contains('"') {
+        let mut list = Vec::new();
+        let mut rest = trimmed;
+        while let Some(start) = rest.find('"') {
+            rest = &rest[start + 1..];
+            if let Some(end) = rest.find('"') {
+                let item = rest[..end].trim();
+                if !item.is_empty() {
+                    list.push(item.to_owned());
+                }
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        list
+    } else {
+        vec![trimmed.to_owned()]
+    };
+    tokens
+        .into_iter()
+        .map(|token| {
+            let raw = PathBuf::from(&token);
+            let mut path = if raw.is_absolute() {
+                raw
+            } else {
+                dir.join(raw)
+            };
+            if is_save
+                && path.extension().is_none()
+                && let Some(ext) = default_ext
+                    .map(|e| e.trim_start_matches('.'))
+                    .filter(|e| !e.is_empty())
+            {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(".");
+                name.push(ext);
+                path = PathBuf::from(name);
+            }
+            path
+        })
+        .collect()
+}
+
+/// Syncs Explorer selection into the dialog filename box (when the input isn't actively focused).
+pub(crate) fn sync_from_explorer(explorer: &Entity<Explorer>, window: &Window, cx: &mut App) {
+    let Some((mode, input, input_focused, last_selection)) =
+        cx.try_global::<DialogSession>().map(|s| {
+            (
+                s.request.mode,
+                s.input.clone(),
+                s.input.read(cx).focus_handle(cx).is_focused(window),
+                s.last_selection.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    let selected: Vec<PathBuf> = {
+        let ex = explorer.read(cx);
+        let Some(dir) = ex.current_path() else {
+            return;
+        };
+        let Some(view) = ex.view() else {
+            return;
+        };
+        ex.selection
+            .names()
+            .filter_map(|name| view.iter().find(|entry| entry.name == *name))
+            .filter(|entry| {
+                if mode == DialogMode::Folder {
+                    entry.is_dir_like()
+                } else {
+                    !entry.is_dir_like()
+                }
+            })
+            .map(|entry| dir.join(&*entry.name))
+            .collect()
+    };
+    if selected == last_selection {
+        return;
+    }
+    cx.global_mut::<DialogSession>()
+        .last_selection
+        .clone_from(&selected);
+    if !input_focused && !selected.is_empty() {
+        let formatted = format_names(&selected);
+        input.update(cx, |inp, cx| inp.set_text(formatted, cx));
+    }
+}
+
+/// Called from `Explorer::open_index` when double-clicking or pressing Enter on a file.
+pub(crate) fn submit_from_list(paths: Vec<PathBuf>, cx: &mut App) {
+    let Some(mode) = cx.try_global::<DialogSession>().map(|s| s.request.mode) else {
+        return;
+    };
+    if mode == DialogMode::Folder || paths.is_empty() {
+        return;
+    }
+    let session = cx.global::<DialogSession>();
+    let overwrite = mode == DialogMode::Save && session.request.overwrite_prompt;
+    let file_type_index = (session.active_type as u32) + 1;
+    if overwrite && let Some(first) = paths.first().filter(|p| p.exists()) {
+        cx.global_mut::<DialogSession>().confirm_overwrite = Some(first.clone());
+        cx.global_mut::<DialogSession>().error_note = None;
+        return;
+    }
+    finish(
+        DialogReply::Selected {
+            paths: paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            file_type_index,
+        },
+        cx,
+    );
+}
+
+/// Confirms the current filename box or selection when pressing the primary action button or Enter.
+pub(crate) fn confirm_current(explorer: &Entity<Explorer>, cx: &mut App) {
+    let Some(dir) = explorer.read(cx).current_path().map(Path::to_path_buf) else {
+        return;
+    };
+    let (mode, typed, default_ext, overwrite_prompt, file_must_exist, file_type_index, multi) = {
+        let Some(session) = cx.try_global::<DialogSession>() else {
+            return;
+        };
+        (
+            session.request.mode,
+            session.input.read(cx).text().to_owned(),
+            session.request.default_ext.clone(),
+            session.request.overwrite_prompt,
+            session.request.file_must_exist,
+            (session.active_type as u32) + 1,
+            session.request.multi_select,
+        )
+    };
+    if mode == DialogMode::Folder {
+        let selected_dir = cx
+            .try_global::<DialogSession>()
+            .and_then(|s| s.last_selection.first().cloned())
+            .filter(|p| p.is_dir());
+        let chosen = if typed.trim().is_empty() {
+            selected_dir.unwrap_or(dir)
+        } else {
+            parse_typed_paths(&typed, &dir, None, false)
+                .into_iter()
+                .next()
+                .unwrap_or(dir)
+        };
+        if !chosen.is_dir() {
+            cx.global_mut::<DialogSession>().error_note =
+                Some(t!("dialog.folder_missing").into_owned());
+            return;
+        }
+        finish(
+            DialogReply::Selected {
+                paths: vec![chosen.to_string_lossy().into_owned()],
+                file_type_index,
+            },
+            cx,
+        );
+        return;
+    }
+    let mut paths = parse_typed_paths(
+        &typed,
+        &dir,
+        default_ext.as_deref(),
+        mode == DialogMode::Save,
+    );
+    if paths.is_empty() {
+        return;
+    }
+    if !multi && paths.len() > 1 {
+        paths.truncate(1);
+    }
+    if mode == DialogMode::Open {
+        if let [only] = paths.as_slice()
+            && only.is_dir()
+        {
+            return;
+        }
+        if file_must_exist && paths.iter().any(|p| !p.exists()) {
+            cx.global_mut::<DialogSession>().error_note =
+                Some(t!("dialog.file_missing").into_owned());
+            return;
+        }
+    } else if overwrite_prompt && let Some(existing) = paths.first().filter(|p| p.exists()) {
+        cx.global_mut::<DialogSession>().confirm_overwrite = Some(existing.clone());
+        cx.global_mut::<DialogSession>().error_note = None;
+        return;
+    }
+    finish(
+        DialogReply::Selected {
+            paths: paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            file_type_index,
+        },
+        cx,
+    );
+}
+
+/// Renders the bottom dialog bar (and overwrite confirmation modal) when running `--dialog`.
+pub(crate) fn render_bar(
+    workspace: &Workspace,
+    window: &Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    if !cx.has_global::<DialogSession>() {
+        return None;
+    }
+    let explorer_entity = workspace.active_view().clone();
+    let (
+        mode,
+        input,
+        file_name_label,
+        ok_label,
+        file_types,
+        active_type,
+        menu_open,
+        confirm_overwrite,
+        error_note,
+    ) = {
+        let session = cx.global::<DialogSession>();
+        let ok = session
+            .request
+            .ok_label
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| match session.request.mode {
+                DialogMode::Open => t!("dialog.open").into_owned(),
+                DialogMode::Save => t!("dialog.save").into_owned(),
+                DialogMode::Folder => t!("dialog.select_folder").into_owned(),
+            });
+        let label = session
+            .request
+            .file_name_label
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| match session.request.mode {
+                DialogMode::Folder => t!("dialog.folder_name").into_owned(),
+                DialogMode::Open | DialogMode::Save => t!("dialog.file_name").into_owned(),
+            });
+        (
+            session.request.mode,
+            session.input.clone(),
+            label,
+            ok,
+            session.request.file_types.clone(),
+            session.active_type,
+            session.menu_open,
+            session.confirm_overwrite.clone(),
+            session.error_note.clone(),
+        )
+    };
+    let pattern = active_pattern(cx).map(str::to_owned);
+    explorer_entity.update(cx, |ex, _| ex.sync_dialog_filter(pattern.as_deref()));
+    sync_from_explorer(&explorer_entity, window, cx);
+    let filter_picker =
+        render_filter_picker(mode, &file_types, active_type, menu_open, &explorer_entity);
+    let bar = render_dialog_footer(
+        error_note,
+        file_name_label,
+        input,
+        filter_picker,
+        ok_label,
+        explorer_entity,
+    );
+    let element = if let Some(path) = confirm_overwrite {
+        render_overwrite_prompt(bar, &path, active_type)
+    } else {
+        bar
+    };
+    Some(element)
+}
+
+fn render_filter_picker(
+    mode: DialogMode,
+    file_types: &[FileTypeSpec],
+    active_type: usize,
+    menu_open: bool,
+    explorer_entity: &Entity<Explorer>,
+) -> Option<gpui::Div> {
+    if mode == DialogMode::Folder || file_types.is_empty() {
+        return None;
+    }
+    let label = file_types
+        .get(active_type)
+        .map_or_default(|spec| format!("{} ({})", spec.name, spec.pattern));
+    let list = file_types.to_vec();
+    let explorer = explorer_entity.clone();
+    Some(
+        div()
+            .relative()
+            .child(
+                Button::new("dialog-filter-btn", label)
+                    .variant(ButtonVariant::Standard)
+                    .size(ButtonSize::Regular)
+                    .on_click(|_, _, cx| {
+                        let open = cx.global::<DialogSession>().menu_open;
+                        cx.global_mut::<DialogSession>().menu_open = !open;
+                    }),
+            )
+            .when(menu_open, move |d| {
+                d.child(
+                    div()
+                        .occlude()
+                        .absolute()
+                        .bottom(px(38.))
+                        .right_0()
+                        .min_w(px(220.))
+                        .p(theme::s_4())
+                        .rounded(theme::r_8())
+                        .bg(theme::overlay())
+                        .border_1()
+                        .border_color(theme::line())
+                        .shadow(theme::elev_float())
+                        .flex()
+                        .flex_col()
+                        .gap(theme::s_2())
+                        .children(list.into_iter().enumerate().map(|(ix, spec)| {
+                            let text = format!("{} ({})", spec.name, spec.pattern);
+                            let active = ix == active_type;
+                            let explorer_for_click = explorer.clone();
+                            div()
+                                .id(("dialog-filter-opt", ix))
+                                .px(theme::s_8())
+                                .py(theme::s_4())
+                                .rounded(theme::r_row())
+                                .text_size(theme::fs_12())
+                                .text_color(theme::text())
+                                .when(active, |el| el.bg(theme::selection()))
+                                .hover(|s| s.bg(theme::wash()))
+                                .cursor_pointer()
+                                .child(text)
+                                .on_click(move |_, _, cx| {
+                                    let st = cx.global_mut::<DialogSession>();
+                                    st.active_type = ix;
+                                    st.menu_open = false;
+                                    explorer_for_click.update(cx, |_, cx| cx.notify());
+                                })
+                        })),
+                )
+            }),
+    )
+}
+
+fn render_dialog_footer(
+    error_note: Option<String>,
+    file_name_label: String,
+    input: Entity<TextInput>,
+    filter_picker: Option<gpui::Div>,
+    ok_label: String,
+    explorer_confirm: Entity<Explorer>,
+) -> AnyElement {
+    div()
+        .occlude()
+        .w_full()
+        .px(theme::s_12())
+        .py(theme::s_8())
+        .bg(theme::frame_solid())
+        .border_t_1()
+        .border_color(theme::line())
+        .flex()
+        .flex_col()
+        .gap(theme::s_6())
+        .ui_font()
+        .when_some(error_note, |d, note| {
+            d.child(
+                div()
+                    .text_size(theme::fs_12())
+                    .text_color(theme::danger())
+                    .child(note),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::s_8())
+                .child(
+                    div()
+                        .text_size(theme::fs_12())
+                        .text_color(theme::text_subtle())
+                        .flex_shrink_0()
+                        .child(file_name_label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(theme::s_8())
+                        .py(theme::s_4())
+                        .rounded(theme::r_row())
+                        .bg(theme::surface())
+                        .border_1()
+                        .border_color(theme::line())
+                        .child(input),
+                )
+                .children(filter_picker),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s_8())
+                .child(
+                    Button::new(
+                        "dialog-native-fallback",
+                        t!("dialog.use_windows").into_owned(),
+                    )
+                    .variant(ButtonVariant::Quiet)
+                    .size(ButtonSize::Regular)
+                    .on_click(|_, _, cx| fallback_to_windows(cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s_8())
+                        .child(
+                            Button::new("dialog-cancel", t!("dialog.cancel").into_owned())
+                                .variant(ButtonVariant::Standard)
+                                .size(ButtonSize::Regular)
+                                .on_click(|_, _, cx| cancel(cx)),
+                        )
+                        .child(
+                            Button::new("dialog-confirm", ok_label)
+                                .variant(ButtonVariant::Primary)
+                                .size(ButtonSize::Regular)
+                                .on_click(move |_, _, cx| {
+                                    confirm_current(&explorer_confirm, cx);
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_overwrite_prompt(bar: AnyElement, path: &Path, active_type: usize) -> AnyElement {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let file_type_index = (active_type as u32) + 1;
+    let path_text = path.to_string_lossy().into_owned();
+    div()
+        .relative()
+        .w_full()
+        .child(bar)
+        .child(
+            div()
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(theme::scrim())
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, _| {})
+                .child(
+                    div()
+                        .w(px(360.))
+                        .p(theme::s_16())
+                        .rounded(theme::r_8())
+                        .bg(theme::overlay())
+                        .border_1()
+                        .border_color(theme::line())
+                        .shadow(theme::elev_float())
+                        .flex()
+                        .flex_col()
+                        .gap(theme::s_12())
+                        .ui_font()
+                        .child(
+                            div()
+                                .text_size(theme::fs_14())
+                                .text_color(theme::text())
+                                .child(t!("dialog.overwrite_title", name = name).into_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(theme::s_8())
+                                .child(
+                                    Button::new(
+                                        "dialog-overwrite-cancel",
+                                        t!("dialog.cancel").into_owned(),
+                                    )
+                                    .variant(ButtonVariant::Standard)
+                                    .size(ButtonSize::Regular)
+                                    .on_click(|_, _, cx| {
+                                        cx.global_mut::<DialogSession>().confirm_overwrite = None;
+                                    }),
+                                )
+                                .child(
+                                    Button::new(
+                                        "dialog-overwrite-confirm",
+                                        t!("dialog.replace").into_owned(),
+                                    )
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ButtonSize::Regular)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            finish(
+                                                DialogReply::Selected {
+                                                    paths: vec![path_text.clone()],
+                                                    file_type_index,
+                                                },
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn init_dialog_services(cx: &mut App) -> Services {
+    let store = SettingsStore::init(crate::settings::default_path(), cx);
+    crate::search_history::SearchHistory::init(None, cx);
+    crate::saved_workspaces::WorkspaceStore::init(None, cx);
+    crate::shelf::ShelfStore::init(None, cx);
+    crate::tags::TagStore::init(None, None, cx);
+    crate::follow_settings::follow_language_setting(&store, cx);
+    let remotes = crate::remote_shell::start(&store, cx);
+    let system: Arc<dyn crate::shell::Shell> = Arc::new(SystemShell);
+    let archives = crate::remote_shell::start_archives(Arc::clone(&system), &remotes, cx);
+    let files = arke_remote::RoutingFs::new(Arc::new(RealFs), Arc::clone(&remotes));
+    let shell = crate::remote_shell::RemoteShell::new(system, Arc::clone(&remotes));
+    let listed = Arc::clone(&archives);
+    Services {
+        fs: Arc::new(files.with_archives(listed)),
+        shell: Arc::new(shell.with_archives(archives)),
+        remotes,
+    }
+}
+
+fn open_dialog_window(
+    request: DialogRequest,
+    initial_dir: PathBuf,
+    title: String,
+    started_at: Instant,
+    services: Services,
+    cx: &mut App,
+) {
+    let initial_name = request.file_name.as_deref().map_or_default(|s| {
+        Path::new(s)
+            .file_name()
+            .map_or_else(|| s.to_owned(), |n| n.to_string_lossy().into_owned())
+    });
+    let active_type = request
+        .file_type_index
+        .saturating_sub(1)
+        .min(request.file_types.len().saturating_sub(1) as u32) as usize;
+    let input = cx.new(|cx| {
+        let mut inp = TextInput::new("", cx);
+        inp.set_text(initial_name, cx);
+        inp
+    });
+    let input_sub_entity = input.clone();
+    cx.set_global(DialogSession {
+        request,
+        active_type,
+        input,
+        last_selection: Vec::new(),
+        menu_open: false,
+        confirm_overwrite: None,
+        error_note: None,
+        replied: false,
+    });
+    cx.on_app_quit(|cx| {
+        if cx.has_global::<DialogSession>() {
+            let session = cx.global_mut::<DialogSession>();
+            if !session.replied {
+                session.replied = true;
+                emit_reply(&DialogReply::Cancelled);
+            }
+        }
+        async {}
+    })
+    .detach();
+    let window_bounds =
+        WindowBounds::Windowed(Bounds::centered(None, size(px(1020.), px(660.)), cx));
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(window_bounds),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            window_decorations: Some(crate::chrome::DECORATIONS),
+            focus: true,
+            window_min_size: Some(min_window_size(None, cx)),
+            window_background: if theme::mica() {
+                gpui::WindowBackgroundAppearance::MicaBackdrop
+            } else {
+                gpui::WindowBackgroundAppearance::Opaque
+            },
+            ..Default::default()
+        },
+        move |window, cx| {
+            let ws = cx.new(|cx| {
+                Workspace::new(
+                    services,
+                    initial_dir,
+                    false,
+                    None,
+                    None,
+                    started_at,
+                    window,
+                    cx,
+                )
+            });
+            let ws_obs = ws.clone();
+            cx.observe_global::<DialogSession>(move |cx| {
+                ws_obs.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+            let ws_for_input = ws.clone();
+            cx.subscribe(
+                &input_sub_entity,
+                move |_, event: &InputEvent, cx| match event {
+                    InputEvent::Confirm => {
+                        let explorer = ws_for_input.read(cx).active_view().clone();
+                        confirm_current(&explorer, cx);
+                    }
+                    InputEvent::Cancel => cancel(cx),
+                    InputEvent::Changed => {
+                        if cx.has_global::<DialogSession>() {
+                            cx.global_mut::<DialogSession>().error_note = None;
+                        }
+                    }
+                },
+            )
+            .detach();
+            ws
+        },
+    );
+    if opened.is_err() {
+        fallback_to_windows(cx);
+    }
+}
+
+/// Entry point of `arke.exe --dialog`.
+pub(crate) fn run_cli() -> std::process::ExitCode {
+    let mut line = String::new();
+    let request = std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .ok()
+        .and_then(|_| serde_json::from_str::<DialogRequest>(line.trim()).ok());
+    let Some(request) = request else {
+        emit_reply(&DialogReply::Fallback);
+        return std::process::ExitCode::SUCCESS;
+    };
+    crate::crashlog::init();
+    platform::sys::refresh_ui_settings();
+    rust_i18n::set_locale(&platform::sys::ui_locale());
+    theme::set_mica_available(use_mica());
+    let initial_dir = initial_folder(&request);
+    let started_at = Instant::now();
+    let title = request
+        .title
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match request.mode {
+            DialogMode::Open => t!("dialog.open").into_owned(),
+            DialogMode::Save => t!("dialog.save_as").into_owned(),
+            DialogMode::Folder => t!("dialog.select_folder").into_owned(),
+        });
+    let app = application().with_assets(Assets);
+    app.run(move |cx| {
+        cx.set_quit_mode(QuitMode::LastWindowClosed);
+        let services = init_dialog_services(cx);
+        crate::workspace::bind_keys(cx);
+        crate::explorer::bind_keys(cx);
+        open_dialog_window(request, initial_dir, title, started_at, services, cx);
+    });
+    std::process::ExitCode::SUCCESS
+}
+
+fn initial_folder(request: &DialogRequest) -> PathBuf {
+    for candidate in [
+        request.folder.as_deref(),
+        request.default_folder.as_deref(),
+        request
+            .file_name
+            .as_deref()
+            .and_then(|p| Path::new(p).parent().and_then(Path::to_str)),
+    ] {
+        if let Some(raw) = candidate
+            && !raw.is_empty()
+        {
+            let path = PathBuf::from(raw);
+            if path.is_dir() {
+                return path;
+            }
+        }
+    }
+    platform::paths::home()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_matches_wildcard_lists() {
+        assert!(matches_filter("page.wxml", "*.wxml;*.wxss;*.js"));
+        assert!(matches_filter("STYLE.WXSS", "*.wxml;*.wxss;*.js"));
+        assert!(!matches_filter("notes.txt", "*.wxml;*.wxss;*.js"));
+        assert!(matches_filter("anything.bin", "*.*"));
+        assert!(matches_filter("anything.bin", "*"));
+        assert!(matches_filter("a.png", "?.png"));
+        assert!(!matches_filter("ab.png", "?.png"));
+    }
+
+    #[test]
+    fn parses_single_and_quoted_multi_names() {
+        let dir = Path::new(r"C:\Work");
+        assert_eq!(
+            parse_typed_paths("report", dir, Some("docx"), true),
+            vec![PathBuf::from(r"C:\Work\report.docx")]
+        );
+        assert_eq!(
+            parse_typed_paths(r#""a.txt" "b.txt""#, dir, None, false),
+            vec![
+                PathBuf::from(r"C:\Work\a.txt"),
+                PathBuf::from(r"C:\Work\b.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reply_round_trips_matching_proxy_schema() {
+        let reply = DialogReply::Selected {
+            paths: vec![r"C:\Work\a.txt".into()],
+            file_type_index: 2,
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert!(json.contains("\"status\":\"selected\""));
+        assert_eq!(serde_json::from_str::<DialogReply>(&json).unwrap(), reply);
+    }
+}

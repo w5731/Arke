@@ -335,6 +335,19 @@ impl Render for Workspace {
                 crate::explorer::keys_changed_mid_drag(window, cx);
             })
             .child(body)
+            .when_some(
+                {
+                    #[cfg(windows)]
+                    {
+                        crate::file_dialog::render_bar(self, window, cx)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        None::<gpui::AnyElement>
+                    }
+                },
+                gpui::ParentElement::child,
+            )
             .child(Self::watch_pointer_exit(cx))
             .children(self.render_split_drop_zone(cx))
             // Horizontal tabs: the pin zone floats under the start of the strip, where the pinned

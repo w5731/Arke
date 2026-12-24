@@ -820,6 +820,11 @@ impl Explorer {
         if is_dir {
             self.navigate(path, NavKind::New, cx);
         } else {
+            #[cfg(windows)]
+            if crate::file_dialog::is_active(cx) {
+                crate::file_dialog::submit_from_list(vec![path], cx);
+                return;
+            }
             self.open_file(path, cx);
         }
     }

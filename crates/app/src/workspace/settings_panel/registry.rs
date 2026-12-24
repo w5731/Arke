@@ -1457,6 +1457,16 @@ pub(super) static ROWS: &[Row] = &[
     .when(|_| cfg!(windows))
     .holds(on_off!(win_e_opens_arke)),
     Row::new(
+        (P::Integration, G::WindowsShell, 22),
+        "replace-file-dialogs",
+        "settings.replace_file_dialogs",
+        startup::replace_file_dialogs,
+    )
+    .words(&["dialog", "open", "save", "picker", "com"])
+    .windows()
+    .when(|_| cfg!(windows))
+    .holds(on_off!(replace_file_dialogs)),
+    Row::new(
         (P::Integration, G::WindowsShell, 25),
         "system-drag",
         "settings.system_drag",
@@ -1872,6 +1882,7 @@ mod tests {
         let s = Settings {
             open_folders_in_arke: !defaults.open_folders_in_arke,
             win_e_opens_arke: !defaults.win_e_opens_arke,
+            replace_file_dialogs: !defaults.replace_file_dialogs,
             system_drag: !defaults.system_drag,
             start_menu: !defaults.start_menu,
             autostart: !defaults.autostart,
@@ -1883,7 +1894,13 @@ mod tests {
         assert_eq!(keys(changed(&s, None)), ["show-hidden"]);
         assert_eq!(
             keys(changed(&s, Some(PageId::Integration))),
-            ["takeover", "win-e", "system-drag", "start-menu"]
+            [
+                "takeover",
+                "win-e",
+                "replace-file-dialogs",
+                "system-drag",
+                "start-menu"
+            ]
         );
     }
 

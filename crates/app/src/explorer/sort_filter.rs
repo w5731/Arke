@@ -341,10 +341,59 @@ impl Explorer {
             // back.
             return Some(Arc::clone(&f.entries));
         }
+        #[cfg(windows)]
+        if let Some(df) = &self.dialog_filter
+            && df
+                .source
+                .as_ref()
+                .is_some_and(|src| Arc::ptr_eq(src, &model.entries))
+        {
+            return Some(Arc::clone(&df.entries));
+        }
         if let Some(tree) = self.tree_view() {
             return Some(tree);
         }
         Some(Arc::clone(&model.entries))
+    }
+
+    /// Updates the active wildcard filter used by `arke.exe --dialog` mode.
+    #[cfg(windows)]
+    pub(crate) fn sync_dialog_filter(&mut self, pattern: Option<&str>) {
+        let Some(pattern) = pattern.filter(|p| !p.trim().is_empty()) else {
+            self.dialog_filter = None;
+            return;
+        };
+        let Some(model) = &self.model else {
+            self.dialog_filter = Some(super::DialogFilter {
+                pattern: pattern.to_owned(),
+                source: None,
+                entries: Arc::default(),
+            });
+            return;
+        };
+        let already = self.dialog_filter.as_ref().is_some_and(|df| {
+            df.pattern == pattern
+                && df
+                    .source
+                    .as_ref()
+                    .is_some_and(|src| Arc::ptr_eq(src, &model.entries))
+        });
+        if already {
+            return;
+        }
+        let filtered: Vec<Entry> = model
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.is_dir_like() || crate::file_dialog::matches_filter(&entry.name, pattern)
+            })
+            .cloned()
+            .collect();
+        self.dialog_filter = Some(super::DialogFilter {
+            pattern: pattern.to_owned(),
+            source: Some(Arc::clone(&model.entries)),
+            entries: Arc::new(filtered),
+        });
     }
 
     /// No name and no filters to search for (blank, or `content:""` still being typed).

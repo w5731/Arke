@@ -260,7 +260,9 @@ fn code_stays_in_its_layer() {
                     .get(no + 1)
                     .is_some_and(|next| next.trim_start().starts_with(".collect"));
             let copy = nul && collected && (utf16 || utf16_before);
+            // `dialog-proxy` is a standalone COM DLL that intentionally avoids linking `arke-core`.
             if name != "core/wide.rs"
+                && !name.starts_with("dialog-proxy/")
                 && (copy || (code.contains("fn wide(") && code.contains("Vec<u16>")))
             {
                 problem("a copy of wide(): use arke_core::wide");
