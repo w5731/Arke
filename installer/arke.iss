@@ -53,6 +53,12 @@
 #ifndef SourceExe
   #error Pass /DSourceExe=<path to arke.exe>
 #endif
+#ifndef SourceDialogDll
+  #define DefaultDialogDll ExtractFilePath(SourceExe) + "arke_dialog.dll"
+  #if FileExists(DefaultDialogDll)
+    #define SourceDialogDll DefaultDialogDll
+  #endif
+#endif
 #if Arch == "arm64"
   #define ArchSuffix "-arm64"
   #define ArchAllowed "arm64"
@@ -345,11 +351,15 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arke.exe.new"; Flags: ignoreversion; AfterInstall: PutNewIn
+#ifdef SourceDialogDll
+Source: "{#SourceDialogDll}"; DestDir: "{app}"; DestName: "arke_dialog.dll"; Flags: ignoreversion
+#endif
 
 [UninstallDelete]
 ; Setup only knows arke.exe.new.
 Type: files; Name: "{app}\arke.exe"
 Type: files; Name: "{app}\arke.exe.kept*"
+Type: files; Name: "{app}\arke_dialog.dll"
 
 [Icons]
 ; The installed copy's AppUserModelID (`crates/platform/src/windows/app_id.rs`): pinned from
@@ -492,12 +502,36 @@ end;
   `arke --restore-explorer` does, for when there is no program to run
   (crates/core/src/folder_handler.rs). The setting and Arke's own record of what was there before
   stay, so an Arke installed later takes folders over again. }
+procedure HandDialogsBack;
+var
+  Key, Server: String;
+  I: Integer;
+begin
+  for I := 0 to 1 do
+  begin
+    if I = 0 then
+      Key := 'Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}'
+    else
+      Key := 'Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}';
+    if RegQueryStringValue(HKCU, Key + '\InprocServer32', '', Server)
+      and (CompareText(ExtractFileName(Server), 'arke_dialog.dll') = 0) then
+    begin
+      RegDeleteValue(HKCU, Key + '\InprocServer32', '');
+      RegDeleteValue(HKCU, Key + '\InprocServer32', 'ThreadingModel');
+      if RegDeleteKeyIfEmpty(HKCU, Key + '\InprocServer32') then
+        RegDeleteKeyIfEmpty(HKCU, Key);
+      Log('Handed file dialog back to Windows: ' + Key);
+    end;
+  end;
+end;
+
 procedure HandFoldersBack;
 begin
   HandBack('Software\Classes\Folder\shell\open', 'Software\Classes\Folder');
   HandBack('Software\Classes\Folder\shell\explore', 'Software\Classes\Folder');
   HandBack('Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow',
     'Software\Classes\CLSID');
+  HandDialogsBack;
 end;
 
 { Ask a running Arke to quit. Nothing happens when none is running. }
