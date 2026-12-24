@@ -413,6 +413,9 @@ pub(crate) fn confirm_current(explorer: &Entity<Explorer>, cx: &mut App) {
         mode == DialogMode::Save,
     );
     if paths.is_empty() {
+        paths.clone_from(&cx.global::<DialogSession>().last_selection);
+    }
+    if paths.is_empty() {
         return;
     }
     if !multi && paths.len() > 1 {
@@ -520,6 +523,18 @@ pub(crate) fn render_bar(
     Some(element)
 }
 
+fn format_filter_label(spec: &FileTypeSpec) -> String {
+    let name = spec.name.trim();
+    let pattern = spec.pattern.trim();
+    if name.is_empty() {
+        return pattern.to_owned();
+    }
+    if pattern.is_empty() || name.contains('(') {
+        return name.to_owned();
+    }
+    format!("{name} ({pattern})")
+}
+
 fn render_filter_picker(
     mode: DialogMode,
     file_types: &[FileTypeSpec],
@@ -532,16 +547,47 @@ fn render_filter_picker(
     }
     let label = file_types
         .get(active_type)
-        .map_or_default(|spec| format!("{} ({})", spec.name, spec.pattern));
+        .map_or_default(format_filter_label);
     let list = file_types.to_vec();
     let explorer = explorer_entity.clone();
     Some(
         div()
             .relative()
+            .flex_shrink_0()
             .child(
-                Button::new("dialog-filter-btn", label)
-                    .variant(ButtonVariant::Standard)
-                    .size(ButtonSize::Regular)
+                div()
+                    .id("dialog-filter-btn")
+                    .w(px(220.))
+                    .h(theme::h_ctl())
+                    .px(theme::s_8())
+                    .rounded(theme::r_row())
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::line())
+                    .hover(|s| s.bg(theme::wash()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s_6())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(theme::fs_12())
+                            .text_color(theme::text())
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::fs_12())
+                            .text_color(theme::text_subtle())
+                            .flex_shrink_0()
+                            .child("▾"),
+                    )
                     .on_click(|_, _, cx| {
                         let open = cx.global::<DialogSession>().menu_open;
                         cx.global_mut::<DialogSession>().menu_open = !open;
@@ -550,11 +596,14 @@ fn render_filter_picker(
             .when(menu_open, move |d| {
                 d.child(
                     div()
+                        .id("dialog-filter-menu")
                         .occlude()
                         .absolute()
                         .bottom(px(38.))
                         .right_0()
-                        .min_w(px(220.))
+                        .w(px(320.))
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
                         .p(theme::s_4())
                         .rounded(theme::r_8())
                         .bg(theme::overlay())
@@ -565,14 +614,18 @@ fn render_filter_picker(
                         .flex_col()
                         .gap(theme::s_2())
                         .children(list.into_iter().enumerate().map(|(ix, spec)| {
-                            let text = format!("{} ({})", spec.name, spec.pattern);
+                            let text = format_filter_label(&spec);
                             let active = ix == active_type;
                             let explorer_for_click = explorer.clone();
                             div()
                                 .id(("dialog-filter-opt", ix))
+                                .w_full()
                                 .px(theme::s_8())
-                                .py(theme::s_4())
+                                .py(theme::s_6())
                                 .rounded(theme::r_row())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(theme::fs_12())
                                 .text_color(theme::text())
                                 .when(active, |el| el.bg(theme::selection()))
@@ -602,23 +655,15 @@ fn render_dialog_footer(
     div()
         .occlude()
         .w_full()
-        .px(theme::s_12())
-        .py(theme::s_8())
+        .px(theme::s_16())
+        .py(theme::s_12())
         .bg(theme::frame_solid())
         .border_t_1()
         .border_color(theme::line())
         .flex()
         .flex_col()
-        .gap(theme::s_6())
+        .gap(theme::s_8())
         .ui_font()
-        .when_some(error_note, |d, note| {
-            d.child(
-                div()
-                    .text_size(theme::fs_12())
-                    .text_color(theme::danger())
-                    .child(note),
-            )
-        })
         .child(
             div()
                 .flex()
@@ -634,14 +679,16 @@ fn render_dialog_footer(
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(200.))
+                        .h(theme::h_ctl())
                         .px(theme::s_8())
-                        .py(theme::s_4())
                         .rounded(theme::r_row())
                         .bg(theme::surface())
                         .border_1()
                         .border_color(theme::line())
-                        .child(input),
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(input)),
                 )
                 .children(filter_picker),
         )
@@ -652,13 +699,27 @@ fn render_dialog_footer(
                 .justify_between()
                 .gap(theme::s_8())
                 .child(
-                    Button::new(
-                        "dialog-native-fallback",
-                        t!("dialog.use_windows").into_owned(),
-                    )
-                    .variant(ButtonVariant::Quiet)
-                    .size(ButtonSize::Regular)
-                    .on_click(|_, _, cx| fallback_to_windows(cx)),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s_8())
+                        .child(
+                            Button::new(
+                                "dialog-native-fallback",
+                                t!("dialog.use_windows").into_owned(),
+                            )
+                            .variant(ButtonVariant::Quiet)
+                            .size(ButtonSize::Small)
+                            .on_click(|_, _, cx| fallback_to_windows(cx)),
+                        )
+                        .when_some(error_note, |d, note| {
+                            d.child(
+                                div()
+                                    .text_size(theme::fs_12())
+                                    .text_color(theme::danger())
+                                    .child(note),
+                            )
+                        }),
                 )
                 .child(
                     div()

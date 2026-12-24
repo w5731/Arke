@@ -409,7 +409,13 @@ fn show_common(
                 }
                 for sink in sinks {
                     // SAFETY: calling host-advised `IFileDialogEvents::OnFileOk`.
-                    unsafe { sink.OnFileOk(self_dialog) }?;
+                    // Per Win32 COM rules, sinks return `E_NOTIMPL` for events they don't handle;
+                    // only `S_FALSE` (or another failure) rejects the selection.
+                    if let Err(err) = unsafe { sink.OnFileOk(self_dialog) }
+                        && err.code() != E_NOTIMPL
+                    {
+                        return Err(err);
+                    }
                 }
                 return Ok(());
             }
