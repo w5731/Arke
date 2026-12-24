@@ -15,7 +15,11 @@ use crate::explorer::Explorer;
 impl Workspace {
     /// When dragged files leave the window, hand off from Arke's drag to Windows drag and drop so they can
     /// land in browsers, mail, the desktop and so on. Mouse moves are only tracked while a drag is active.
-    pub(super) fn render_drag_out_watch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_drag_out_watch(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         use crate::explorer::PendingDragOut;
         if !cx.has_active_drag() {
             if cx.has_global::<PendingDragOut>() {
@@ -27,6 +31,12 @@ impl Workspace {
             return None;
         }
         let shell = Arc::clone(&self.services.shell);
+        if shell.supports_immediate_drag_out()
+            && crate::settings::SettingsStore::try_global(cx)
+                .is_none_or(|store| store.read(cx).settings.system_drag)
+        {
+            Self::maybe_start_immediate_ole_drag(&shell, window.window_handle(), cx);
+        }
         Some(
             gpui::canvas(
                 |_, _, _| (),
@@ -65,7 +75,7 @@ impl Workspace {
                                     }
                                 );
                             }
-                            hand_drag_to_windows(&moved, window, cx, false);
+                            hand_drag_to_windows(&moved, window, cx, false, false);
                         }
                     });
                     // Another program took the mouse in the middle of the drag (Alt+Tab, #326):
@@ -93,7 +103,7 @@ impl Workspace {
                             log::info!(
                                 "press lost mid-drag: the files go to Windows drag and drop"
                             );
-                            hand_drag_to_windows(&shell, window, cx, true);
+                            hand_drag_to_windows(&shell, window, cx, true, false);
                         }
                     });
                 },
@@ -102,6 +112,73 @@ impl Workspace {
             .size_0()
             .into_any_element(),
         )
+    }
+
+    /// Starts Windows' modal OLE drag right after a file drag begins (once staged and after a
+    /// brief wait for the drag image) so system-wide drag listeners and floating drop bars see
+    /// the drag immediately even while the cursor is still inside Arke's window.
+    fn maybe_start_immediate_ole_drag(
+        shell: &Arc<dyn crate::shell::Shell>,
+        handle: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::explorer::PendingDragOut;
+        let pending = cx.global::<PendingDragOut>();
+        if pending.ole_scheduled
+            || pending.locked.is_some()
+            || pending
+                .recycled
+                .as_ref()
+                .is_some_and(|recycled| recycled.ids.is_none())
+        {
+            return;
+        }
+        let id = pending.id();
+        cx.global_mut::<PendingDragOut>().ole_scheduled = true;
+        let shell = Arc::clone(shell);
+        cx.spawn(async move |_, cx| {
+            // Give the background drag-image job a brief window to finish so the native drag
+            // preview opens with the real thumbnail/icon instead of starting bare.
+            for _ in 0..6 {
+                let ready = cx.update(|cx| {
+                    let Some(pending) = cx.try_global::<PendingDragOut>() else {
+                        return Some(false);
+                    };
+                    if !cx.has_active_drag() || pending.id() != id {
+                        return Some(false);
+                    }
+                    if pending.image.is_some() {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                });
+                match ready {
+                    Some(true) => break,
+                    Some(false) => return,
+                    None => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(8))
+                            .await;
+                    }
+                }
+            }
+            let _ = cx.update_window(handle, |_, window, cx| {
+                if !cx.has_active_drag()
+                    || cx
+                        .try_global::<PendingDragOut>()
+                        .is_none_or(|pending| pending.id() != id)
+                {
+                    return;
+                }
+                if !shell.drag_button_held() && !cx.has_global::<crate::touch_hold::TouchPress>() {
+                    return;
+                }
+                log::info!("drag out: starting immediate system OLE drag");
+                hand_drag_to_windows(&shell, window, cx, false, true);
+            });
+        })
+        .detach();
     }
 
     /// While a drag runs, any release ends it whatever the drop did, and clears what the drag's
@@ -189,11 +266,16 @@ fn drags(button: MouseButton, cx: &App) -> bool {
 
 /// Hands the files of the current drag to Windows drag and drop, once (the drag-out data is taken):
 /// the cursor left the window, or another program took the mouse mid-drag (`after_lost_press`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single hand-off sequence keeps the drag state transitions together"
+)]
 fn hand_drag_to_windows(
     shell: &Arc<dyn crate::shell::Shell>,
     window: &mut Window,
     cx: &mut App,
     after_lost_press: bool,
+    stay_in_ole: bool,
 ) {
     use crate::explorer::PendingDragOut;
     if !cx.has_global::<PendingDragOut>() {
@@ -222,18 +304,23 @@ fn hand_drag_to_windows(
     }
     // The page lists the bin again once the drag is over: what was let go on a folder is gone.
     let bin_page = pending.recycled.as_ref().map(|r| r.page.clone());
-    // What the program it ends in may do with the files: the drop policy's answer for a drag
-    // leaving the window, with the keys held as it leaves.
-    let offers = pending
-        .offers(window.modifiers())
-        .map_or(crate::shell::DragOffers::ALL, |a| {
-            crate::shell::DragOffers {
-                copy: a.copy,
-                moves: a.moves,
-                links: a.links,
-            }
-        });
-    // Keep Arke's drag alive (just hidden) so it can resume if the cursor comes back.
+    // What the program it ends in may do with the files. When staying in OLE from the start of
+    // a normal drag, offer all effects so Ctrl/Shift/Alt held at drop time control Copy/Move/Link.
+    let offers = if stay_in_ole && !pending.shelf {
+        crate::shell::DragOffers::ALL
+    } else {
+        pending
+            .offers(window.modifiers())
+            .map_or(crate::shell::DragOffers::ALL, |a| {
+                crate::shell::DragOffers {
+                    copy: a.copy,
+                    moves: a.moves,
+                    links: a.links,
+                }
+            })
+    };
+    // Keep Arke's drag alive (just hidden) so it can resume if the cursor comes back, or be
+    // restored by GPUI's `platform_owned_drag` when `stay_in_ole` keeps the drag in OLE.
     cx.set_global(crate::explorer::DraggingOutside);
     window.refresh();
     let shell = Arc::clone(shell);
@@ -241,9 +328,19 @@ fn hand_drag_to_windows(
     // Enter the Windows drag loop only after this mouse event is handled, outside GPUI's event
     // dispatch.
     cx.spawn(async move |cx| {
+        if stay_in_ole {
+            let _ = cx.update_window(handle, |_, window, cx| {
+                window.suspend_drag_for_platform(cx);
+            });
+        }
         let end = match (&pending.recycled, &pending.remote) {
             (Some(recycled), _) => match &recycled.ids {
-                Some(ids) => shell.drag_out_recycled(ids, pending.image.as_ref(), after_lost_press),
+                Some(ids) => shell.drag_out_recycled(
+                    ids,
+                    pending.image.as_ref(),
+                    after_lost_press,
+                    stay_in_ole,
+                ),
                 None => Ok(crate::shell::DragOutEnd::Finished),
             },
             (None, Some(items)) => {
@@ -259,7 +356,13 @@ fn hand_drag_to_windows(
                         pane.update(cx, |_, cx| Explorer::follow_drop_copies(subject, told, cx));
                     }
                 });
-                shell.drag_out_remote(items, pending.image.as_ref(), after_lost_press, &copies)
+                shell.drag_out_remote(
+                    items,
+                    pending.image.as_ref(),
+                    after_lost_press,
+                    stay_in_ole,
+                    &copies,
+                )
             }
             (None, None) => {
                 // Where the system's drag runs in the window's own event loop (Linux), it is
@@ -280,6 +383,7 @@ fn hand_drag_to_windows(
                         offers,
                         pending.image.as_ref(),
                         after_lost_press,
+                        stay_in_ole,
                     ),
                 }
             }
@@ -294,11 +398,17 @@ fn hand_drag_to_windows(
             if cx.has_global::<crate::explorer::DraggingOutside>() {
                 cx.remove_global::<crate::explorer::DraggingOutside>();
             }
-            if matches!(end, Ok(crate::shell::DragOutEnd::Returned)) && cx.has_active_drag() {
+            if !stay_in_ole
+                && matches!(end, Ok(crate::shell::DragOutEnd::Returned))
+                && cx.has_active_drag()
+            {
                 // Dragged back in: Arke's drag continues, and leaving again hands off to Windows
                 // again.
                 cx.set_global(pending);
             } else {
+                if stay_in_ole {
+                    window.end_platform_drag(cx);
+                }
                 crate::explorer::stop_drag(window, cx);
                 // The finger that held the drag was lifted in Windows' drag loop, which GPUI's
                 // touch handling doesn't hear of: the next drag is not a finger's (#1621).

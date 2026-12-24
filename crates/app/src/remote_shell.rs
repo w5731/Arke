@@ -1854,12 +1854,20 @@ impl Shell for RemoteShell {
         offers: crate::shell::DragOffers,
         image: Option<&DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
     ) -> Result<DragOutEnd, ShellError> {
         // Remote drags hand over virtual files (`drag_out_remote`), never URLs.
         if paths.iter().any(|p| off_disk(p)) {
             return Ok(DragOutEnd::Finished);
         }
-        self.inner.drag_out(paths, offers, image, after_lost_press)
+        self.inner
+            .drag_out(paths, offers, image, after_lost_press, stay_in_ole)
+    }
+    fn supports_immediate_drag_out(&self) -> bool {
+        self.inner.supports_immediate_drag_out()
+    }
+    fn drag_button_held(&self) -> bool {
+        self.inner.drag_button_held()
     }
     fn start_drag_out(
         &self,
@@ -1881,10 +1889,11 @@ impl Shell for RemoteShell {
         items: &Arc<RemoteItems>,
         image: Option<&DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
         copies: &flume::Sender<DropCopy>,
     ) -> Result<DragOutEnd, ShellError> {
         self.inner
-            .drag_out_remote(items, image, after_lost_press, copies)
+            .drag_out_remote(items, image, after_lost_press, stay_in_ole, copies)
     }
     fn escape_pressed(&self) -> bool {
         self.inner.escape_pressed()
@@ -1958,8 +1967,10 @@ impl Shell for RemoteShell {
         ids: &crate::shell::RecycleIds,
         image: Option<&DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
     ) -> Result<DragOutEnd, ShellError> {
-        self.inner.drag_out_recycled(ids, image, after_lost_press)
+        self.inner
+            .drag_out_recycled(ids, image, after_lost_press, stay_in_ole)
     }
     fn recycle_purge(
         &self,

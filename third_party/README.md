@@ -1274,6 +1274,10 @@ With them, tests read what a screen reader is given through `Window::debug_a11y_
   (nothing by default; gpui-pre-windows keeps the size in a `Cell` and answers
   `WM_GETMINMAXINFO` with it): the smallest size follows the interface's scale, which is read
   after the first window opened and can change later (#480). Worth offering upstream.
+- `src/window.rs` `Window::suspend_drag_for_platform` and `Window::end_platform_drag`: lets
+  Windows park the active drag in `platform_owned_drag` while `SHDoDragDrop` runs over this window
+  too, so leaving and re-entering keeps the original drag payload and cleans up when the modal
+  drag ends.
 
 The `examples`, `tests` and `benches` folders and their
 `Cargo.toml` entries are left out. Offered upstream; drop this copy once a gpui-pre has it.

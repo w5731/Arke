@@ -56,9 +56,9 @@ pub use clipboard::{
     set_clipboard_text,
 };
 pub use drag::{
-    DragOutcome, DragWatch, Over, drag_object_out, drag_object_out_watched, drag_out,
-    drag_out_recycled, escape_pressed, follow_finger_with, other_window_at_cursor, recycle_ids,
-    window_at_cursor,
+    DragOutcome, DragWatch, Over, drag_button_held, drag_object_out, drag_object_out_watched,
+    drag_out, drag_out_recycled, escape_pressed, follow_finger_with, other_window_at_cursor,
+    recycle_ids, window_at_cursor,
 };
 pub(crate) use engine::long_form;
 use engine::recycled_key;

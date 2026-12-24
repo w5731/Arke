@@ -1457,6 +1457,16 @@ pub(super) static ROWS: &[Row] = &[
     .when(|_| cfg!(windows))
     .holds(on_off!(win_e_opens_arke)),
     Row::new(
+        (P::Integration, G::WindowsShell, 25),
+        "system-drag",
+        "settings.system_drag",
+        startup::system_drag,
+    )
+    .words(&["drag", "drop", "ole", "floating"])
+    .windows()
+    .when(|_| cfg!(windows))
+    .holds(on_off!(system_drag)),
+    Row::new(
         (P::Integration, G::WindowsShell, 30),
         "start-menu",
         startup::START_MENU_TITLE,
@@ -1862,6 +1872,7 @@ mod tests {
         let s = Settings {
             open_folders_in_arke: !defaults.open_folders_in_arke,
             win_e_opens_arke: !defaults.win_e_opens_arke,
+            system_drag: !defaults.system_drag,
             start_menu: !defaults.start_menu,
             autostart: !defaults.autostart,
             keep_running: !defaults.keep_running,
@@ -1872,7 +1883,7 @@ mod tests {
         assert_eq!(keys(changed(&s, None)), ["show-hidden"]);
         assert_eq!(
             keys(changed(&s, Some(PageId::Integration))),
-            ["takeover", "win-e", "start-menu"]
+            ["takeover", "win-e", "system-drag", "start-menu"]
         );
     }
 

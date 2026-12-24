@@ -1372,15 +1372,27 @@ pub(crate) trait Shell: Send + Sync + 'static {
     /// coming back over Arke doesn't hand it back (Arke's own drag is over).
     /// `offers` is what the program the drag ends in may do with them (the drop policy's
     /// [`crate::explorer::drop_policy::Op::HandOut`]).
+    /// `stay_in_ole`: keep the drag in Windows' modal OLE loop even while the pointer is over
+    /// Arke's own window so system-wide drag listeners see the drag right away.
     fn drag_out(
         &self,
         paths: &[PathBuf],
         offers: DragOffers,
         image: Option<&DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
     ) -> Result<DragOutEnd, ShellError> {
-        let _ = (paths, offers, image, after_lost_press);
+        let _ = (paths, offers, image, after_lost_press, stay_in_ole);
         Ok(DragOutEnd::Finished)
+    }
+    /// Whether this platform can run the entire file drag inside the system's modal OLE drag
+    /// loop while keeping Arke's own drop targets working.
+    fn supports_immediate_drag_out(&self) -> bool {
+        false
+    }
+    /// Whether a dragging mouse button (left or right) or touch contact is currently held down.
+    fn drag_button_held(&self) -> bool {
+        false
     }
     /// Starts [`Self::drag_out`] on systems where the drag runs in `window`'s own event loop
     /// (Linux: Wayland's and X11's drag and drop), so the call can't wait for the drop: how it
@@ -1512,8 +1524,9 @@ pub(crate) trait Shell: Send + Sync + 'static {
         ids: &RecycleIds,
         image: Option<&DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
     ) -> Result<DragOutEnd, ShellError> {
-        let _ = (ids, image, after_lost_press);
+        let _ = (ids, image, after_lost_press, stay_in_ole);
         Ok(DragOutEnd::Finished)
     }
     /// Permanently deletes Recycle Bin items (their data and their bin records). Shows no Windows dialogs: the caller
@@ -1605,9 +1618,10 @@ pub(crate) trait Shell: Send + Sync + 'static {
         items: &Arc<crate::remote_shell::RemoteItems>,
         image: Option<&DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
         copies: &flume::Sender<crate::remote_shell::DropCopy>,
     ) -> Result<DragOutEnd, ShellError> {
-        let _ = (items, image, after_lost_press, copies);
+        let _ = (items, image, after_lost_press, stay_in_ole, copies);
         Ok(DragOutEnd::Finished)
     }
     /// Clears the clipboard after a cut and paste, only if the sequence is still `seq` so later copies survive. Background thread.

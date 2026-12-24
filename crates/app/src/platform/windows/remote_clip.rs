@@ -1081,6 +1081,7 @@ pub(crate) fn drag_out(
     items: &Arc<RemoteItems>,
     image: Option<&DragImage>,
     after_lost_press: bool,
+    stay_in_ole: bool,
     told: &flume::Sender<crate::remote_shell::DropCopy>,
 ) -> Result<Option<DragOutcome>, ShellError> {
     if items.listed().is_none() {
@@ -1110,6 +1111,7 @@ pub(crate) fn drag_out(
             &data,
             image,
             after_lost_press,
+            stay_in_ole,
             windows::Win32::System::Ole::DROPEFFECT_COPY,
             super::fileops::DragWatch {
                 dropped,

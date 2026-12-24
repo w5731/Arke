@@ -1,0 +1,26 @@
+Arke: expose `Window::suspend_drag_for_platform` and `Window::end_platform_drag` so Windows' modal OLE drag can keep the original drag payload across `DragLeave`/`DragEnter`.
+
+diff --git a/src/window.rs b/src/window.rs
+index 8a0cb18e266816273d4f4c706903c3d5ca22e21..a92673ba68a0fd49e0848e18dd661a7ef16a3480 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -3509,6 +3509,19 @@ impl Window {
+         true
+     }
+ 
++    /// Arke: parks the active drag while Windows' modal OLE drag runs over this window too, so
++    /// leaving and re-entering the window preserves the original drag payload instead of turning
++    /// it into `ExternalPaths` or clearing it on `DragLeave`.
++    pub fn suspend_drag_for_platform(&mut self, cx: &mut App) -> bool {
++        cx.hand_active_drag_to_platform(self.handle.window_id())
++    }
++
++    /// Arke: clears a drag parked with [`Self::suspend_drag_for_platform`] once the modal OLE drag
++    /// loop has finished.
++    pub fn end_platform_drag(&mut self, cx: &mut App) -> bool {
++        cx.end_platform_drag(self.handle.window_id())
++    }
++
+     /// Arke: the smallest size the window can be given from here on, in place of
+     /// `WindowOptions::window_min_size`. Only Windows takes it.
+     pub fn set_min_size(&mut self, min: Size<Pixels>) {

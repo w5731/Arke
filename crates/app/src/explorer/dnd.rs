@@ -290,6 +290,8 @@ pub(crate) struct PendingDragOut {
     pub(crate) recycled: Option<RecycledOut>,
     /// Drag generation; a finished image is only applied to the drag it was made for.
     id: u64,
+    /// Whether the immediate OLE drag hand-off task was already scheduled for this drag.
+    pub(crate) ole_scheduled: bool,
 }
 
 /// Recycle Bin items being dragged, for the hand-off to Windows (#739).
@@ -306,6 +308,11 @@ pub(crate) struct RecycledOut {
 }
 
 impl PendingDragOut {
+    /// Generation id of the current drag.
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
     /// What the program the drag ends in may do with the files: the drop policy's answer for a
     /// drag leaving the window with `modifiers` held.
     pub(crate) fn offers(&self, modifiers: Modifiers) -> Option<Allowed> {
@@ -536,6 +543,7 @@ impl DragPreview {
                 shelf,
                 recycled: None,
                 id,
+                ole_scheduled: false,
             });
         }
         if dragged.shelf.is_some() || dragged.level.is_some() {
@@ -594,6 +602,7 @@ impl DragPreview {
                 ids: None,
             }),
             id,
+            ole_scheduled: false,
         });
         if let (Some(first), Some(source)) = (items.first(), dragged.source.upgrade()) {
             let services = source.read(cx).services.clone();
@@ -678,6 +687,7 @@ impl DragPreview {
                         shelf,
                         recycled: None,
                         id,
+                        ole_scheduled: false,
                     });
                 }
                 Ok(Err(err)) => log::info!("remote items not listed for drag out: {err}"),
@@ -3309,6 +3319,7 @@ mod tests {
                 shelf,
                 recycled: None,
                 id: 0,
+                ole_scheduled: false,
             }
             .offers(Modifiers {
                 shift,

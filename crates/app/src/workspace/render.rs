@@ -356,7 +356,7 @@ impl Render for Workspace {
                         .child(zone)
                 }))
             })
-            .children(self.render_drag_out_watch(cx))
+            .children(self.render_drag_out_watch(window, cx))
             .children(Self::render_drag_end_watch(cx))
             .children(self.render_tab_drop_watch(cx))
             .children(editor)

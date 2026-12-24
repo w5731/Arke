@@ -32,6 +32,7 @@ pub fn drag_out(
     offers: crate::types::DragOffers,
     image: Option<&crate::types::DragImage>,
     after_lost_press: bool,
+    stay_in_ole: bool,
 ) -> Result<Option<DragOutcome>, PlatformError> {
     use windows::Win32::System::Ole::{
         DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
@@ -47,7 +48,14 @@ pub fn drag_out(
             | effect(offers.links, DROPEFFECT_LINK).0,
     );
     let data = DragData::new(paths)?;
-    drag_object_out(&data.object, image, after_lost_press, effects)
+    run_drag(
+        &data.object,
+        image,
+        after_lost_press,
+        stay_in_ole,
+        effects,
+        None,
+    )
 }
 
 /// What a drag of local files offers the program they are dropped on, for as long as it runs.
@@ -236,6 +244,7 @@ pub fn drag_out_recycled(
     ids: &crate::types::RecycleIds,
     image: Option<&crate::types::DragImage>,
     after_lost_press: bool,
+    stay_in_ole: bool,
 ) -> Result<Option<DragOutcome>, PlatformError> {
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::DROPEFFECT_MOVE;
@@ -259,7 +268,14 @@ pub fn drag_out_recycled(
     // SAFETY: the children are whole, zero-terminated ID lists relative to the folder that outlive
     // the call; the data object keeps its own copies.
     let data: IDataObject = unsafe { folder.GetUIObjectOf(HWND::default(), &children, None) }?;
-    drag_object_out(&data, image, after_lost_press, DROPEFFECT_MOVE)
+    run_drag(
+        &data,
+        image,
+        after_lost_press,
+        stay_in_ole,
+        DROPEFFECT_MOVE,
+        None,
+    )
 }
 
 /// Runs Windows' drag loop for `data`, offering `effects` to the drop target (see
@@ -270,7 +286,17 @@ pub fn drag_object_out(
     after_lost_press: bool,
     effects: windows::Win32::System::Ole::DROPEFFECT,
 ) -> Result<Option<DragOutcome>, PlatformError> {
-    run_drag(data, image, after_lost_press, effects, None)
+    run_drag(data, image, after_lost_press, false, effects, None)
+}
+
+/// Whether the left or right mouse button (or a finger) is currently held down.
+pub fn drag_button_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    // SAFETY: plain key state queries.
+    let left = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0;
+    // SAFETY: plain key state queries.
+    let right = unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) } < 0;
+    left || right || finger_down()
 }
 
 /// Where the window system says a finger is on the screen while one is down.
@@ -379,16 +405,25 @@ pub fn drag_object_out_watched(
     data: &windows::Win32::System::Com::IDataObject,
     image: Option<&crate::types::DragImage>,
     after_lost_press: bool,
+    stay_in_ole: bool,
     effects: windows::Win32::System::Ole::DROPEFFECT,
     watch: DragWatch,
 ) -> Result<Option<DragOutcome>, PlatformError> {
-    run_drag(data, image, after_lost_press, effects, Some(watch))
+    run_drag(
+        data,
+        image,
+        after_lost_press,
+        stay_in_ole,
+        effects,
+        Some(watch),
+    )
 }
 
 fn run_drag(
     data: &windows::Win32::System::Com::IDataObject,
     image: Option<&crate::types::DragImage>,
     after_lost_press: bool,
+    stay_in_ole: bool,
     effects: windows::Win32::System::Ole::DROPEFFECT,
     watch: Option<DragWatch>,
 ) -> Result<Option<DragOutcome>, PlatformError> {
@@ -399,9 +434,10 @@ fn run_drag(
         crate::windows::dragimage::attach(data, image);
     }
     // Custom drop source: cancel when the cursor returns to the Arke window so Arke's
-    // internal drag can take over.
+    // internal drag can take over, unless `stay_in_ole` runs the entire drag in OLE so
+    // system-wide drag listeners see it immediately even inside Arke's window.
     let home = drag_home();
-    let source = drag_source::ReturnAware::new(home, after_lost_press, watch);
+    let source = drag_source::ReturnAware::new(home, after_lost_press, stay_in_ole, watch);
     let returned = Rc::clone(&source.returned);
     let (end, target) = (Rc::clone(&source.end), Rc::clone(&source.target));
     let source: windows::Win32::System::Ole::IDropSource = source.into();
@@ -845,6 +881,9 @@ mod drag_source {
         /// Handed over after another program took the mouse (Alt+Tab, #326): see
         /// the app's `Shell::drag_out`.
         after_lost_press: bool,
+        /// Keep the drag in Windows' OLE loop even while the pointer is over `home` so
+        /// external drop widgets stay aware of the drag immediately.
+        stay_in_ole: bool,
         /// Windows has reported the button down in this drag.
         seen_down: Cell<bool>,
         /// The pointer has been seen off Arke in this drag.
@@ -867,6 +906,7 @@ mod drag_source {
         pub(super) fn new(
             home: HWND,
             after_lost_press: bool,
+            stay_in_ole: bool,
             watch: Option<super::DragWatch>,
         ) -> Self {
             let goes_on = watch.as_ref().is_some_and(|w| w.goes_on);
@@ -876,6 +916,7 @@ mod drag_source {
                 target: Rc::default(),
                 returned: Rc::default(),
                 after_lost_press,
+                stay_in_ole,
                 seen_down: Cell::new(goes_on),
                 been_away: Cell::new(goes_on),
                 asked: Cell::new(goes_on),
@@ -942,7 +983,7 @@ mod drag_source {
                 };
             }
             self.seen_down.set(true);
-            if self.after_lost_press {
+            if self.after_lost_press || self.stay_in_ole {
                 return Answer::Go;
             }
             if over_home() {
@@ -1008,6 +1049,16 @@ mod drag_source {
                     "drag out: first asked ({})",
                     super::cursor_window_note(self.home)
                 );
+                // When starting inside Arke's window, nudge the pointer in place once so OLE
+                // delivers DragEnter to the window under the cursor even if the hand rests.
+                if self.stay_in_ole && !super::finger_down() {
+                    let mut cursor = POINT::default();
+                    // SAFETY: a valid out pointer.
+                    if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
+                        // SAFETY: plain call; the pointer stays where it is.
+                        let _ = unsafe { SetCursorPos(cursor.x, cursor.y) };
+                    }
+                }
             }
             let answer = self.answer(down, || self.cursor_home());
             if !away && self.been_away.get() {
@@ -1482,7 +1533,7 @@ mod drag_tests {
     fn a_drag_after_a_lost_press_drops_only_once_the_button_was_seen() {
         use super::drag_source::{Answer, ReturnAware};
         use windows::Win32::Foundation::HWND;
-        let lost = ReturnAware::new(HWND::default(), true, None);
+        let lost = ReturnAware::new(HWND::default(), true, false, None);
         assert_eq!(
             lost.answer(false, || true),
             Answer::Cancel,
@@ -1491,17 +1542,24 @@ mod drag_tests {
         assert_eq!(lost.answer(true, || true), Answer::Go, "over Arke: goes on");
         assert_eq!(lost.answer(false, || false), Answer::Drop);
 
-        let ordinary = ReturnAware::new(HWND::default(), false, None);
+        let ordinary = ReturnAware::new(HWND::default(), false, false, None);
         assert_eq!(ordinary.answer(true, || false), Answer::Go);
         assert_eq!(ordinary.answer(true, || true), Answer::Home);
         assert_eq!(ordinary.answer(false, || false), Answer::Drop);
 
         // #1261: handed over with the pointer still on Arke's edge, the drag stays Windows'
         // until the pointer has been off Arke; then coming back hands it back.
-        let edge = ReturnAware::new(HWND::default(), false, None);
+        let edge = ReturnAware::new(HWND::default(), false, false, None);
         assert_eq!(edge.answer(true, || true), Answer::Go, "not off Arke yet");
         assert_eq!(edge.answer(true, || true), Answer::Go);
         assert_eq!(edge.answer(true, || false), Answer::Go, "off Arke");
         assert_eq!(edge.answer(true, || true), Answer::Home, "back over Arke");
+
+        // Immediate OLE drag: stays in Windows' drag loop even while over Arke and after returning.
+        let staying = ReturnAware::new(HWND::default(), false, true, None);
+        assert_eq!(staying.answer(true, || true), Answer::Go);
+        assert_eq!(staying.answer(true, || false), Answer::Go);
+        assert_eq!(staying.answer(true, || true), Answer::Go);
+        assert_eq!(staying.answer(false, || true), Answer::Drop);
     }
 }

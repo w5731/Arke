@@ -1753,14 +1753,23 @@ impl Shell for WinShell {
         offers: crate::shell::DragOffers,
         image: Option<&crate::shell::DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
         let _modal = modal_drag();
-        fileops::drag_out(paths, offers, image, after_lost_press)
+        fileops::drag_out(paths, offers, image, after_lost_press, stay_in_ole)
             .map(|outcome| match outcome {
                 Some(fileops::DragOutcome::Returned) => crate::shell::DragOutEnd::Returned,
                 _ => crate::shell::DragOutEnd::Finished,
             })
             .map_err(ShellError::from)
+    }
+
+    fn supports_immediate_drag_out(&self) -> bool {
+        true
+    }
+
+    fn drag_button_held(&self) -> bool {
+        fileops::drag_button_held()
     }
 
     fn recycle_drag_ids(
@@ -1776,9 +1785,10 @@ impl Shell for WinShell {
         ids: &crate::shell::RecycleIds,
         image: Option<&crate::shell::DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
         let _modal = modal_drag();
-        fileops::drag_out_recycled(ids, image, after_lost_press)
+        fileops::drag_out_recycled(ids, image, after_lost_press, stay_in_ole)
             .map(|outcome| match outcome {
                 Some(fileops::DragOutcome::Returned) => crate::shell::DragOutEnd::Returned,
                 _ => crate::shell::DragOutEnd::Finished,
@@ -1925,9 +1935,10 @@ impl Shell for WinShell {
         items: &Arc<crate::remote_shell::RemoteItems>,
         image: Option<&crate::shell::DragImage>,
         after_lost_press: bool,
+        stay_in_ole: bool,
         copies: &flume::Sender<crate::remote_shell::DropCopy>,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
-        let outcome = remote_clip::drag_out(items, image, after_lost_press, copies)?;
+        let outcome = remote_clip::drag_out(items, image, after_lost_press, stay_in_ole, copies)?;
         Ok(match outcome {
             Some(fileops::DragOutcome::Returned) => crate::shell::DragOutEnd::Returned,
             _ => crate::shell::DragOutEnd::Finished,

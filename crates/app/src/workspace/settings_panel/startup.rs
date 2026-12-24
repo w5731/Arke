@@ -290,6 +290,19 @@ pub(super) fn win_e(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement 
     ))
 }
 
+/// Immediate system OLE drag on Windows so external floating drop bars react even while dragging
+/// inside Arke's window.
+pub(super) fn system_drag(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Copy,
+        t!("settings.system_drag"),
+        Some(t!("settings.system_drag_desc")),
+        switch("system-drag", p.s.system_drag, |st| {
+            st.system_drag = !st.system_drag;
+        }),
+    )
+}
+
 /// The Start menu shortcut; not shown for an installed copy, whose installer made one.
 pub(super) fn start_menu(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     unless_portable(card(

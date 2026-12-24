@@ -1270,6 +1270,7 @@ impl Shell for FakeShell {
         offers: crate::shell::DragOffers,
         image: Option<&crate::shell::DragImage>,
         after_lost_press: bool,
+        _stay_in_ole: bool,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
         self.dragged_out.lock().push(paths.to_vec());
         self.dragged_out_offers.lock().push(offers);
@@ -1458,6 +1459,7 @@ impl Shell for FakeShell {
         ids: &crate::shell::RecycleIds,
         _image: Option<&crate::shell::DragImage>,
         _after_lost_press: bool,
+        _stay_in_ole: bool,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
         self.dragged_recycled.lock().push(ids.children.len());
         Ok(crate::shell::DragOutEnd::Finished)
