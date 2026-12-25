@@ -974,53 +974,52 @@ fn open_dialog_window(
     })
     .detach();
     let opened = cx.open_window(dialog_window_options(title, cx), move |window, cx| {
-            if let Some(hwnd) = crate::shell::window_ref(window) {
-                platform::sys::label_app_window(hwnd);
-            }
-            let ws = cx.new(|cx| {
-                let mut workspace = Workspace::new(
-                    services,
-                    initial_dir,
-                    false,
-                    None,
-                    None,
-                    started_at,
-                    window,
-                    cx,
-                );
-                workspace.mark_opened_on_folder();
-                workspace.list_in_first_frame(cx);
-                workspace
-            });
-            let ws_obs = ws.clone();
-            cx.observe_global::<DialogSession>(move |cx| {
-                ws_obs.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
-            let ws_for_input = ws.clone();
-            cx.subscribe(
-                &input_sub_entity,
-                move |_, event: &InputEvent, cx| match event {
-                    InputEvent::Confirm => {
-                        let explorer = ws_for_input.read(cx).active_view().clone();
-                        confirm_current(&explorer, cx);
+        if let Some(hwnd) = crate::shell::window_ref(window) {
+            platform::sys::label_app_window(hwnd);
+        }
+        let ws = cx.new(|cx| {
+            let mut workspace = Workspace::new(
+                services,
+                initial_dir,
+                false,
+                None,
+                None,
+                started_at,
+                window,
+                cx,
+            );
+            workspace.mark_opened_on_folder();
+            workspace.list_in_first_frame(cx);
+            workspace
+        });
+        let ws_obs = ws.clone();
+        cx.observe_global::<DialogSession>(move |cx| {
+            ws_obs.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        let ws_for_input = ws.clone();
+        cx.subscribe(
+            &input_sub_entity,
+            move |_, event: &InputEvent, cx| match event {
+                InputEvent::Confirm => {
+                    let explorer = ws_for_input.read(cx).active_view().clone();
+                    confirm_current(&explorer, cx);
+                }
+                InputEvent::Cancel => cancel(cx),
+                InputEvent::Changed => {
+                    if cx.has_global::<DialogSession>() {
+                        cx.global_mut::<DialogSession>().error_note = None;
                     }
-                    InputEvent::Cancel => cancel(cx),
-                    InputEvent::Changed => {
-                        if cx.has_global::<DialogSession>() {
-                            cx.global_mut::<DialogSession>().error_note = None;
-                        }
-                    }
-                },
-            )
-            .detach();
-            if is_save {
-                let focus_handle = input_focus_entity.read(cx).focus_handle(cx);
-                window.focus(&focus_handle, cx);
-            }
-            ws
-        },
-    );
+                }
+            },
+        )
+        .detach();
+        if is_save {
+            let focus_handle = input_focus_entity.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+        }
+        ws
+    });
     match opened {
         Ok(handle) => {
             let _ = handle.update(cx, |_, window, _| {
