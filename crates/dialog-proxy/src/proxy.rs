@@ -43,9 +43,9 @@ use windows::Win32::UI::Shell::{
     SHCreateShellItemArrayFromIDLists, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, DispatchMessageW, GetForegroundWindow, MSG,
-    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SetForegroundWindow,
-    TranslateMessage,
+    AllowSetForegroundWindow, BringWindowToTop, DispatchMessageW, GA_ROOT, GetAncestor,
+    GetForegroundWindow, IsIconic, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+    QS_ALLINPUT, SW_RESTORE, SetForegroundWindow, ShowWindow, TranslateMessage,
 };
 use windows::core::{
     GUID, HRESULT, IUnknown, IUnknownImpl, Interface, PCWSTR, PWSTR, Ref, Result, implement,
@@ -75,6 +75,23 @@ impl Drop for ObjectCount {
     }
 }
 
+/// Resolves the top-level owner window so child HWNDs aren't disabled alone and a null owner
+/// falls back to the caller's active foreground window before spawning the dialog process.
+fn resolve_owner_window(owner: HWND) -> HWND {
+    let raw = if owner.0.is_null() {
+        // SAFETY: plain query.
+        unsafe { GetForegroundWindow() }
+    } else {
+        owner
+    };
+    if raw.0.is_null() {
+        return raw;
+    }
+    // SAFETY: walks up to the top-level root window of `raw`.
+    let root = unsafe { GetAncestor(raw, GA_ROOT) };
+    if root.0.is_null() { raw } else { root }
+}
+
 /// Temporarily disables the caller's owner window while Arke's dialog runs modally, restoring it
 /// unconditionally even on error or panic.
 struct OwnerGuard {
@@ -101,15 +118,34 @@ impl OwnerGuard {
             reenable: enabled,
         }
     }
+
+    /// Re-enables the owner window and returns foreground focus to it before the dialog closes.
+    fn restore(&mut self) {
+        if self.hwnd.0.is_null() {
+            self.reenable = false;
+            return;
+        }
+        if self.reenable {
+            self.reenable = false;
+            // SAFETY: pairs with `EnableWindow(hwnd, false)` above.
+            let _ = unsafe { EnableWindow(self.hwnd, true) };
+        }
+        // SAFETY: plain query on the owner window.
+        if unsafe { IsIconic(self.hwnd) }.as_bool() {
+            // SAFETY: restores the owner only if it was minimized while the dialog was open.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_RESTORE) };
+        }
+        // SAFETY: lifts the owner above sibling windows before taking focus.
+        let _ = unsafe { BringWindowToTop(self.hwnd) };
+        // SAFETY: returns focus to the owner window while the dialog is still foreground.
+        let _ = unsafe { SetForegroundWindow(self.hwnd) };
+    }
 }
 
 impl Drop for OwnerGuard {
     fn drop(&mut self) {
-        if self.reenable && !self.hwnd.0.is_null() {
-            // SAFETY: pairs with `EnableWindow(hwnd, false)` above.
-            let _ = unsafe { EnableWindow(self.hwnd, true) };
-            // SAFETY: returns focus to the owner window when the dialog closes.
-            let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        if self.reenable {
+            self.restore();
         }
     }
 }
@@ -315,36 +351,42 @@ fn run_arke_dialog(exe: &Path, request: &DialogRequest, owner: HWND) -> Option<D
         .ok()?;
     // SAFETY: plain Win32 call granting the spawned dialog permission to come to the front.
     let _ = unsafe { AllowSetForegroundWindow(child.id()) };
-    if let Some(mut stdin) = child.stdin.take() {
-        if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    } else {
+    // Keep `stdin` open until we have restored and focused `owner`: the dialog waits for stdin
+    // EOF before closing its window so Windows never shifts focus to an unrelated window.
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+        drop(stdin);
         let _ = child.kill();
         let _ = child.wait();
         return None;
     }
-    let stdout = child.stdout.take()?;
-    let effective_owner = if owner.0.is_null() {
-        // SAFETY: plain query.
-        unsafe { GetForegroundWindow() }
-    } else {
-        owner
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
     };
-    let _guard = OwnerGuard::disable(effective_owner);
-    // SAFETY: creates an unnamed manual-reset event signaled when the dialog process exits.
-    let event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+    let mut guard = OwnerGuard::disable(owner);
+    // SAFETY: creates an unnamed manual-reset event signaled as soon as the dialog replies.
+    let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        guard.restore();
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let raw_event = event.0 as isize;
     let slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let reader_slot = Arc::clone(&slot);
     let handle = std::thread::spawn(move || {
         let mut reply_line = String::new();
         let _ = BufReader::new(stdout).read_line(&mut reply_line);
-        let _ = child.wait();
         *reader_slot.lock() = Some(reply_line);
-        // SAFETY: event handle stays open until after `reader` finishes.
+        // SAFETY: event handle stays open until after `handle.join()`.
         let _ = unsafe { SetEvent(HANDLE(raw_event as *mut _)) };
     });
     // Pump messages while waiting so the host window paints cleanly and never shows Not Responding.
@@ -374,6 +416,17 @@ fn run_arke_dialog(exe: &Path, request: &DialogRequest, owner: HWND) -> Option<D
     let _ = handle.join();
     // SAFETY: event handle created above and no longer used.
     let _ = unsafe { CloseHandle(event) };
+    // Re-enable and foreground the owner BEFORE closing `stdin`, while the dialog still holds the
+    // foreground and has granted our process foreground rights via `AllowSetForegroundWindow`.
+    guard.restore();
+    drop(stdin);
+    // Reap the dialog child without blocking the host UI thread; hold `ObjectCount` so
+    // `DllCanUnloadNow` won't unload this DLL while the reaper thread is running.
+    let keep_alive = ObjectCount::new();
+    let _ = std::thread::spawn(move || {
+        let _keep_alive = keep_alive;
+        let _ = child.wait();
+    });
     let reply_line = slot.lock().take()?;
     serde_json::from_str::<DialogReply>(reply_line.trim()).ok()
 }
@@ -386,8 +439,9 @@ fn show_common(
 ) -> Result<()> {
     let bypass = should_bypass_to_native() || state.borrow().fallback_dialog().is_some();
     if !bypass && let Some(exe) = arke_exe_path() {
-        let request = state.borrow().build_request(is_save, owner);
-        match run_arke_dialog(&exe, &request, owner) {
+        let effective_owner = resolve_owner_window(owner);
+        let request = state.borrow().build_request(is_save, effective_owner);
+        match run_arke_dialog(&exe, &request, effective_owner) {
             Some(DialogReply::Selected {
                 paths,
                 file_type_index,

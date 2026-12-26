@@ -9,10 +9,10 @@
 //! Arke's `Workspace` and `Explorer`, docks a themed dialog bar at the bottom, writes one JSON
 //! [`DialogReply`] line to stdout when confirmed/cancelled/fallback is chosen, and exits cleanly.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arke_core::RealFs;
 use gpui::{
@@ -102,6 +102,7 @@ pub(crate) struct DialogSession {
     confirm_overwrite: Option<PathBuf>,
     error_note: Option<String>,
     replied: bool,
+    closing: bool,
 }
 
 impl gpui::Global for DialogSession {}
@@ -119,23 +120,55 @@ fn emit_reply(reply: &DialogReply) {
     }
 }
 
-/// Finishes the dialog session with `reply` and closes the process cleanly.
+/// Maximum time to wait for the dialog proxy to reclaim foreground and close stdin before quitting.
+const FOREGROUND_HANDOFF_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Finishes the dialog session with `reply`, hands foreground back to the owner window before
+/// closing so Windows never jumps to another window while the owner is still disabled, and exits.
 fn finish(reply: DialogReply, cx: &mut App) {
-    let should_emit = if cx.has_global::<DialogSession>() {
+    let owner = if cx.has_global::<DialogSession>() {
         let session = cx.global_mut::<DialogSession>();
         if session.replied {
-            false
-        } else {
-            session.replied = true;
-            true
+            return;
         }
+        session.replied = true;
+        session.request.owner
     } else {
-        false
+        return;
     };
-    if should_emit {
-        emit_reply(&reply);
+    // Grant the host process foreground rights while this dialog window is still active.
+    if let Some(hwnd) = owner {
+        platform::allow_foreground_for_window(hwnd);
     }
-    cx.quit();
+    emit_reply(&reply);
+    // Keep the dialog window alive until the host re-enables and activates its own window and
+    // closes our stdin pipe (typically < 5 ms), capped by `FOREGROUND_HANDOFF_TIMEOUT`.
+    let (done_tx, done_rx) = flume::bounded::<()>(1);
+    let _ = std::thread::Builder::new()
+        .name("dialog-close-wait".into())
+        .spawn(move || {
+            let mut byte = [0u8; 1];
+            let _ = std::io::stdin().read(&mut byte);
+            let _ = done_tx.send(());
+        });
+    let quit_now = |cx: &mut App| {
+        if cx.has_global::<DialogSession>() {
+            cx.global_mut::<DialogSession>().closing = true;
+        }
+        cx.quit();
+    };
+    cx.spawn(async move |cx| {
+        let _ = done_rx.recv_async().await;
+        cx.update(quit_now);
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(FOREGROUND_HANDOFF_TIMEOUT)
+            .await;
+        cx.update(quit_now);
+    })
+    .detach();
 }
 
 /// Cancels the dialog if no reply was emitted yet.
@@ -927,15 +960,7 @@ fn dialog_window_options(title: String, cx: &App) -> WindowOptions {
     }
 }
 
-fn open_dialog_window(
-    request: DialogRequest,
-    initial_dir: PathBuf,
-    title: String,
-    started_at: Instant,
-    services: Services,
-    cx: &mut App,
-) {
-    let is_save = request.mode == DialogMode::Save;
+fn init_dialog_session(request: DialogRequest, cx: &mut App) -> Entity<TextInput> {
     let initial_name = request.file_name.as_deref().map_or_default(|s| {
         Path::new(s)
             .file_name()
@@ -950,17 +975,16 @@ fn open_dialog_window(
         inp.set_text(initial_name, cx);
         inp
     });
-    let input_sub_entity = input.clone();
-    let input_focus_entity = input.clone();
     cx.set_global(DialogSession {
         request,
         active_type,
-        input,
+        input: input.clone(),
         last_selection: Vec::new(),
         menu_open: false,
         confirm_overwrite: None,
         error_note: None,
         replied: false,
+        closing: false,
     });
     cx.on_app_quit(|cx| {
         if cx.has_global::<DialogSession>() {
@@ -973,10 +997,35 @@ fn open_dialog_window(
         async {}
     })
     .detach();
+    input
+}
+
+fn open_dialog_window(
+    request: DialogRequest,
+    initial_dir: PathBuf,
+    title: String,
+    started_at: Instant,
+    services: Services,
+    cx: &mut App,
+) {
+    let is_save = request.mode == DialogMode::Save;
+    let input = init_dialog_session(request, cx);
+    let input_sub_entity = input.clone();
+    let input_focus_entity = input;
     let opened = cx.open_window(dialog_window_options(title, cx), move |window, cx| {
         if let Some(hwnd) = crate::shell::window_ref(window) {
             platform::sys::label_app_window(hwnd);
         }
+        window.on_window_should_close(cx, |_, cx| {
+            let closing = cx
+                .try_global::<DialogSession>()
+                .is_none_or(|session| session.closing);
+            if closing {
+                return true;
+            }
+            cancel(cx);
+            false
+        });
         let ws = cx.new(|cx| {
             let mut workspace = Workspace::new(
                 services,

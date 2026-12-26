@@ -3402,6 +3402,26 @@ pub(crate) fn open_in_explorer(target: &str) -> bool {
     unsafe { ShellExecuteExW(&raw mut info) }.is_ok()
 }
 
+/// Grants the process owning `owner_hwnd` permission to take the foreground before Arke's dialog
+/// window closes, so focus returns cleanly to the host window instead of jumping to another app.
+pub(crate) fn allow_foreground_for_window(owner_hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, GetWindowThreadProcessId,
+    };
+    if owner_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(owner_hwnd as *mut _);
+    let mut pid: u32 = 0;
+    // SAFETY: plain Win32 query on the owner HWND passed by the dialog proxy.
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    if pid != 0 {
+        // SAFETY: grants the dialog's host process foreground rights while Arke still holds focus.
+        let _ = unsafe { AllowSetForegroundWindow(pid) };
+    }
+}
+
 /// Brings Arke's window to the foreground when another program owns it, without synthesized key
 /// presses or hooks: a short-lived thread briefly shares input state with the thread that holds the
 /// foreground (and `also`, e.g. the File Explorer window just replaced), which makes
