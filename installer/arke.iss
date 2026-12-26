@@ -73,9 +73,9 @@ AppName=Arke
 AppVersion={#AppVersion}
 AppVerName=Arke {#AppVersion}
 AppPublisher=Arke contributors
-AppPublisherURL=https://github.com/Koimsurai/Arke
-AppSupportURL=https://github.com/Koimsurai/Arke/issues
-AppUpdatesURL=https://github.com/Koimsurai/Arke/releases
+AppPublisherURL=https://github.com/w5731/Arke
+AppSupportURL=https://github.com/w5731/Arke/issues
+AppUpdatesURL=https://github.com/w5731/Arke/releases
 VersionInfoVersion={#Copy(AppVersion, 1, Pos("-", AppVersion + "-") - 1)}
 VersionInfoProductName=Arke
 VersionInfoDescription=Arke setup
@@ -352,7 +352,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arke.exe.new"; Flags: ignoreversion; AfterInstall: PutNewIn
 #ifdef SourceDialogDll
-Source: "{#SourceDialogDll}"; DestDir: "{app}"; DestName: "arke_dialog.dll"; Flags: ignoreversion
+Source: "{#SourceDialogDll}"; DestDir: "{app}"; DestName: "arke_dialog.dll.new"; Flags: ignoreversion; AfterInstall: PutDialogDllIn
 #endif
 
 [UninstallDelete]
@@ -360,6 +360,8 @@ Source: "{#SourceDialogDll}"; DestDir: "{app}"; DestName: "arke_dialog.dll"; Fla
 Type: files; Name: "{app}\arke.exe"
 Type: files; Name: "{app}\arke.exe.kept*"
 Type: files; Name: "{app}\arke_dialog.dll"
+Type: files; Name: "{app}\arke_dialog.dll.new"
+Type: files; Name: "{app}\arke_dialog.dll.old*"
 
 [Icons]
 ; The installed copy's AppUserModelID (`crates/platform/src/windows/app_id.rs`): pinned from
@@ -581,6 +583,40 @@ begin
   { By hand: the last page says Arke was installed. }
   if not WizardSilent then
     MsgBox(SetupMessage(msgSetupAborted), mbError, MB_OK);
+end;
+
+{ Puts arke_dialog.dll.new into place as arke_dialog.dll, renaming an in-use DLL aside first so
+  an upgrade succeeds even while a browser or other host process still holds the old DLL mapped. }
+procedure PutDialogDllIn;
+var
+  Dll, NewDll, OldDll: String;
+  I: Integer;
+begin
+  Dll := ExpandConstant('{app}\arke_dialog.dll');
+  NewDll := Dll + '.new';
+  OldDll := Dll + '.old';
+  if not FileExists(NewDll) then
+    Exit;
+  for I := 1 to 99 do
+    DeleteFile(OldDll + IntToStr(I));
+  DeleteFile(OldDll);
+  if FileExists(Dll) then
+  begin
+    if not DeleteFile(Dll) then
+    begin
+      if not RenameFile(Dll, OldDll) then
+      begin
+        for I := 1 to 99 do
+          if not FileExists(OldDll + IntToStr(I)) and RenameFile(Dll, OldDll + IntToStr(I)) then
+            Break;
+      end;
+    end;
+  end;
+  if not RenamePatiently(NewDll, Dll) then
+  begin
+    Log('Could not place arke_dialog.dll');
+    DeleteFile(NewDll);
+  end;
 end;
 
 { What is done after a failure, with the old version back or not. }

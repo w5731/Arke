@@ -44,6 +44,9 @@
 //!                                                 MINISIGN_SECRET_KEY (.minisig)
 //! cargo xtask sign-check                          check that MINISIGN_SECRET_KEY is the key whose
 //!                                                 public half Arke has, without releasing
+//! cargo xtask keygen <secret-out>                 generate an unencrypted minisign keypair,
+//!                                                 writing the secret key to <secret-out> and
+//!                                                 printing the public key for update_sig.rs
 //! cargo xtask gpui-patches <export|apply|check> ...
 //!                                                 keep the GPUI changes in third_party as patch
 //!                                                 files against the crates.io packages
@@ -1240,6 +1243,24 @@ fn cmd_sign_check() -> Result<()> {
     Ok(())
 }
 
+/// `cargo xtask keygen <secret-out>`: generates an unencrypted minisign keypair for fork updates,
+/// writes the secret key text to `<secret-out>`, and prints only the public key (`RW...`).
+fn cmd_keygen(args: &[String]) -> Result<()> {
+    let out = args
+        .first()
+        .context("usage: cargo xtask keygen <secret-out>")?;
+    let pair = minisign::KeyPair::generate_unencrypted_keypair()
+        .map_err(|e| anyhow!("generating minisign keypair: {e}"))?;
+    let secret = pair
+        .sk
+        .to_box(None)
+        .map_err(|e| anyhow!("encoding secret key: {e}"))?
+        .to_string();
+    std::fs::write(out, secret).with_context(|| format!("writing {out}"))?;
+    println!("{}", pair.pk.to_base64());
+    Ok(())
+}
+
 /// Where Arke's update public keys are (`KEYS`).
 const UPDATE_KEYS_FILE: &str = "crates/app/src/update_sig.rs";
 
@@ -1269,13 +1290,24 @@ fn notes_asset(version: &str, lang: &str) -> String {
     }
 }
 
-/// Builds the installer around `exe` with Inno Setup; returns its path.
-fn build_setup(iscc: &Path, version: &str, arch: Arch, exe: &Path, dist: &Path) -> Result<PathBuf> {
-    let status = Command::new(iscc)
-        .arg("/Q")
+/// Builds the installer around `exe` (and optional `dialog_dll`) with Inno Setup; returns its path.
+fn build_setup(
+    iscc: &Path,
+    version: &str,
+    arch: Arch,
+    exe: &Path,
+    dialog_dll: Option<&Path>,
+    dist: &Path,
+) -> Result<PathBuf> {
+    let mut cmd = Command::new(iscc);
+    cmd.arg("/Q")
         .arg(format!("/DAppVersion={version}"))
         .arg(format!("/DArch={}", arch.name))
-        .arg(format!("/DSourceExe={}", exe.display()))
+        .arg(format!("/DSourceExe={}", exe.display()));
+    if let Some(dll) = dialog_dll {
+        cmd.arg(format!("/DSourceDialogDll={}", dll.display()));
+    }
+    let status = cmd
         .arg(format!("/O{}", dist.display()))
         .arg(root().join("installer").join("arke.iss"))
         .status()
@@ -1321,9 +1353,11 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         "arke",
     ]);
     // Linux plays Quick Look's videos in a program of its own, which links GStreamer and goes
-    // next to `arke` (crates/video-host).
+    // next to `arke` (crates/video-host). Windows bundles the opt-in file dialog COM proxy DLL.
     if linux {
         command.args(["-p", "arke-video-host", "--bin", "arke-video-host"]);
+    } else {
+        command.args(["-p", "arke-dialog-proxy", "--lib"]);
     }
     for arch in &arches {
         command.args(["--target", arch.target]);
@@ -1364,9 +1398,14 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         let built_pdb = built.with_extension("pdb");
         std::fs::copy(&built_pdb, &pdb)
             .with_context(|| format!("copying {} to {}", built_pdb.display(), pdb.display()))?;
+        let built_dll = target_dir
+            .join(arch.target)
+            .join(profile)
+            .join("arke_dialog.dll");
+        let dialog_dll = built_dll.is_file().then_some(built_dll.as_path());
         match iscc() {
             Some(iscc) => {
-                let setup = build_setup(&iscc, &version, arch, &exe, &dist)?;
+                let setup = build_setup(&iscc, &version, arch, &exe, dialog_dll, &dist)?;
                 let (hash, len) = write_sha256(&setup)?;
                 println!(
                     "done: {} ({:.1} MB, SHA-256 {hash})",
@@ -1706,9 +1745,10 @@ fn main() -> ExitCode {
         Some("build") => cmd_build(rest).map(|_| ()),
         Some("publish") => cmd_publish(rest),
         Some("sign-check") => cmd_sign_check(),
+        Some("keygen") => cmd_keygen(rest),
         Some("gpui-patches") => gpui_patches::run(&root(), rest),
         _ => Err(anyhow!(
-            "usage: cargo xtask <change|status|version|release-version|i18n|licenses|headers|build|publish|sign-check|gpui-patches> ..."
+            "usage: cargo xtask <change|status|version|release-version|i18n|licenses|headers|build|publish|sign-check|keygen|gpui-patches> ..."
         )),
     };
     match result {
