@@ -903,9 +903,12 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   less per window pixel (about 16 MB for a 2560x1600 window, 33 MB at 4K; the depth buffer entry
   above counts three). `ResizeBuffers` takes the same count and flags from `SwapChainMode` (it
   fails with other flags). The 1-pixel top border swap chain stays as upstream makes it.
-  **`ARKE_SWAP_CHAIN_LEGACY`** (set to anything) makes the swap chains as before, three buffers
-  and no waitable object, for measuring the two against each other; a development aid, not a
-  setting (the log says `Legacy swap chains (ARKE_SWAP_CHAIN_LEGACY is set)`). Measure both with
+  **`ARKE_SWAP_CHAIN_WAITABLE`** (set to anything) enables the two-buffer waitable swap chain
+  for A/B measuring; a development aid, not a setting (the log says
+  `Waitable swap chains (ARKE_SWAP_CHAIN_WAITABLE is set)`). The default is the three-buffer
+  legacy swap chain without a waitable object because two-buffer waitable swap chains accumulated
+  unbounded hover/present lag under high-polling-rate (500-1000 Hz) mouse input on Windows
+  DirectComposition. Measure both with
   `--bench scroll` (`ARKE_FRAME_LOG`, the 90th percentile frame interval) and PresentMon
   (`MsBetweenPresents`, `DisplayLatency`, `PresentMode`), on a GPU and on WARP
   (`ARKE_RENDER_WARP`), 1080p and 4K. Tests: `swap_chain_mode_buffer_count_and_flags`,

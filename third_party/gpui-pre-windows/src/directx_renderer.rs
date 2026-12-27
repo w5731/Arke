@@ -2431,41 +2431,41 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
 /// window's swap chain takes its buffer count and flags from here, so the two can't disagree
 /// (`ResizeBuffers` fails when the flags differ from the swap chain's).
 ///
-/// Waitable (the default): two buffers, a frame latency waitable object and a maximum frame
-/// latency of one frame. The vsync thread ticks a window only when its swap chain has room for a
-/// frame (`FrameLatency`), so a frame is never drawn to wait behind one that isn't shown yet, and
-/// with at most one frame queued a third buffer has nothing to hold: it is one window-sized
-/// buffer less (4 bytes a pixel) for every window.
+/// Legacy (the default): three buffers, no waitable object and the default maximum latency
+/// (three frames), paced by `DwmFlush`. Two-buffer waitable swap chains accumulated unbounded
+/// hover/present lag under high-polling-rate (500-1000 Hz) mouse input on Windows DirectComposition
+/// systems.
 ///
-/// Legacy, with `ARKE_SWAP_CHAIN_LEGACY` set (to anything): the swap chain as it was, three
-/// buffers, no waitable object and the default maximum latency (three frames). **A development
-/// aid for measuring the two against each other, not a setting**; like `ARKE_RENDER_WARP`.
+/// Waitable, with `ARKE_SWAP_CHAIN_WAITABLE` set (to anything): two buffers, a frame latency
+/// waitable object and a maximum frame latency of one frame, ticked only when `FrameLatency`
+/// reports room. **A development aid for measuring the two against each other, not a setting**;
+/// like `ARKE_RENDER_WARP`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwapChainMode {
     Waitable,
     Legacy,
 }
 
-pub(crate) const LEGACY_SWAP_CHAIN: &str = "ARKE_SWAP_CHAIN_LEGACY";
+pub(crate) const WAITABLE_SWAP_CHAIN: &str = "ARKE_SWAP_CHAIN_WAITABLE";
 
 impl SwapChainMode {
     /// Read once per process, so every swap chain is made, and resized, the same way.
     pub(crate) fn current() -> Self {
         static MODE: LazyLock<SwapChainMode> = LazyLock::new(|| {
-            let mode = SwapChainMode::new(std::env::var_os(LEGACY_SWAP_CHAIN).is_some());
-            if mode == SwapChainMode::Legacy {
-                log::info!("Legacy swap chains ({LEGACY_SWAP_CHAIN} is set)");
+            let mode = SwapChainMode::new(std::env::var_os(WAITABLE_SWAP_CHAIN).is_some());
+            if mode == SwapChainMode::Waitable {
+                log::info!("Waitable swap chains ({WAITABLE_SWAP_CHAIN} is set)");
             }
             mode
         });
         *MODE
     }
 
-    fn new(legacy: bool) -> Self {
-        if legacy {
-            SwapChainMode::Legacy
-        } else {
+    fn new(waitable: bool) -> Self {
+        if waitable {
             SwapChainMode::Waitable
+        } else {
+            SwapChainMode::Legacy
         }
     }
 
@@ -2925,21 +2925,21 @@ mod tests {
         Ok(())
     }
 
-    // Arke: the waitable swap chain by default, the legacy one only when asked for.
+    // Arke: the legacy three-buffer swap chain by default, the waitable one only when asked for.
     #[test]
     fn swap_chain_mode_buffer_count_and_flags() {
-        let waitable = SwapChainMode::new(false);
+        let legacy = SwapChainMode::new(false);
+        assert_eq!(legacy, SwapChainMode::Legacy);
+        assert_eq!(legacy.buffer_count(), 3);
+        assert_eq!(legacy.flags(), DXGI_SWAP_CHAIN_FLAG(0));
+
+        let waitable = SwapChainMode::new(true);
         assert_eq!(waitable, SwapChainMode::Waitable);
         assert_eq!(waitable.buffer_count(), 2);
         assert_eq!(
             waitable.flags(),
             DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
         );
-
-        let legacy = SwapChainMode::new(true);
-        assert_eq!(legacy, SwapChainMode::Legacy);
-        assert_eq!(legacy.buffer_count(), 3);
-        assert_eq!(legacy.flags(), DXGI_SWAP_CHAIN_FLAG(0));
     }
 
     // Arke: a waitable swap chain has its object and room for the first frame, and resizes with

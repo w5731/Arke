@@ -150,7 +150,7 @@ impl Drop for LatencyObject {
 /// would take room no frame gives back.
 pub(crate) struct FrameLatency {
     /// The current swap chain's object, replaced with the swap chain. `None` without one: the
-    /// legacy swap chain (`ARKE_SWAP_CHAIN_LEGACY`), or none could be had, and frames are not held.
+    /// legacy swap chain (default), or none could be had, and frames are not held.
     object: Mutex<Option<Arc<LatencyObject>>>,
     /// Room was taken and no frame presented since.
     has_room: AtomicBool,
