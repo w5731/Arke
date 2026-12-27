@@ -119,11 +119,9 @@ pub(crate) fn follow_dialog_handler(
 }
 
 /// Grants the process owning `owner_hwnd` permission to take foreground before a dialog closes.
+#[cfg(windows)]
 pub(crate) fn allow_foreground_for_window(owner_hwnd: isize) {
-    #[cfg(windows)]
     windows::allow_foreground_for_window(owner_hwnd);
-    #[cfg(not(windows))]
-    let _ = owner_hwnd;
 }
 
 /// Whether `arke_dialog.dll` sits beside the current executable (Windows only).

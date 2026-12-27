@@ -40,3 +40,7 @@ features = [
 
 [lints]
 workspace = true
+
+# `#[implement]` expands to `::windows_core`, which cargo shear can't see in the source.
+[package.metadata.cargo-shear]
+ignored = ["windows-core"]
