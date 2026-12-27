@@ -2,6 +2,12 @@
 
 由 `cargo xtask version` 從 `.changeset/` 的檔案產生；英文版是 [CHANGELOG.md](CHANGELOG.md)。
 
+## 0.15.1 (2026-12-27)
+
+### 檢視、圖示與外觀
+
+- `修正` Windows 上高回報率滑鼠移動時懸停高亮與提示滯後的問題
+
 ## 0.15.0 (2026-12-24)
 
 ### 重點
