@@ -227,6 +227,21 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Extracts the first concrete extension (without leading dot) from a semicolon-separated
+/// wildcard filter such as `"*.png;*.jpg"`. Returns `None` for catch-all patterns like `"*.*"`.
+fn first_filter_ext(pattern: &str) -> Option<&str> {
+    for raw in pattern.split(';') {
+        let pat = raw.trim();
+        let Some(ext) = pat.strip_prefix("*.") else {
+            continue;
+        };
+        if !ext.is_empty() && !ext.contains(['*', '?', '.', '\\', '/']) {
+            return Some(ext);
+        }
+    }
+    None
+}
+
 /// Active wildcard pattern of the dialog session, if filtering files.
 pub(crate) fn active_pattern(cx: &App) -> Option<&str> {
     let session = cx.try_global::<DialogSession>()?;
@@ -435,22 +450,30 @@ pub(crate) fn confirm_current(explorer: &Entity<Explorer>, cx: &mut App) {
         mode,
         typed,
         last_selection,
-        default_ext,
+        save_ext,
         overwrite_prompt,
         file_must_exist,
+        path_must_exist,
         file_type_index,
         multi,
     ) = {
         let Some(session) = cx.try_global::<DialogSession>() else {
             return;
         };
+        let filter_ext = session
+            .request
+            .file_types
+            .get(session.active_type)
+            .and_then(|ft| first_filter_ext(&ft.pattern))
+            .map(str::to_owned);
         (
             session.request.mode,
             session.input.read(cx).text().to_owned(),
             session.last_selection.clone(),
-            session.request.default_ext.clone(),
+            filter_ext.or_else(|| session.request.default_ext.clone()),
             session.request.overwrite_prompt,
             session.request.file_must_exist,
+            session.request.path_must_exist,
             (session.active_type as u32) + 1,
             session.request.multi_select,
         )
@@ -464,12 +487,7 @@ pub(crate) fn confirm_current(explorer: &Entity<Explorer>, cx: &mut App) {
     {
         last_selection
     } else if let Some(dir) = dir {
-        parse_typed_paths(
-            &typed,
-            &dir,
-            default_ext.as_deref(),
-            mode == DialogMode::Save,
-        )
+        parse_typed_paths(&typed, &dir, save_ext.as_deref(), mode == DialogMode::Save)
     } else {
         Vec::new()
     };
@@ -490,10 +508,22 @@ pub(crate) fn confirm_current(explorer: &Entity<Explorer>, cx: &mut App) {
                 Some(t!("dialog.file_missing").into_owned());
             return;
         }
-    } else if overwrite_prompt && let Some(existing) = paths.first().filter(|p| p.exists()) {
-        cx.global_mut::<DialogSession>().confirm_overwrite = Some(existing.clone());
-        cx.global_mut::<DialogSession>().error_note = None;
-        return;
+    } else {
+        if let Some(target) = paths.first() {
+            if target.is_dir() {
+                return;
+            }
+            if path_must_exist && target.parent().is_some_and(|parent| !parent.is_dir()) {
+                cx.global_mut::<DialogSession>().error_note =
+                    Some(t!("dialog.folder_missing").into_owned());
+                return;
+            }
+        }
+        if overwrite_prompt && let Some(existing) = paths.first().filter(|p| p.exists()) {
+            cx.global_mut::<DialogSession>().confirm_overwrite = Some(existing.clone());
+            cx.global_mut::<DialogSession>().error_note = None;
+            return;
+        }
     }
     finish(
         DialogReply::Selected {
@@ -1185,6 +1215,9 @@ mod tests {
                 PathBuf::from(r"C:\Work\b.txt"),
             ]
         );
+        assert_eq!(first_filter_ext("*.webp;*.png"), Some("webp"));
+        assert_eq!(first_filter_ext("*.*"), None);
+        assert_eq!(first_filter_ext("*"), None);
     }
 
     #[test]

@@ -288,4 +288,54 @@ mod tests {
         drop(save_factory);
         assert_eq!(DllCanUnloadNow(), S_OK);
     }
+
+    #[test]
+    fn shell_item_handles_nonexistent_save_paths() {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::UI::Shell::SIGDN_FILESYSPATH;
+
+        // SAFETY: initialize COM on the test thread for shell item creation.
+        let coinit = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let temp_dir = std::env::temp_dir();
+        let target = temp_dir.join("arke_dialog_nonexistent_save_test_image.jpg.webp");
+        let _ = std::fs::remove_file(&target);
+        assert!(!target.exists());
+        let expected = target.to_string_lossy().into_owned();
+
+        let item = crate::proxy::shell_item_from_path(&expected).unwrap();
+        // SAFETY: valid `IShellItem`; returned buffer freed via `CoTaskMemFree`.
+        let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.unwrap();
+        // SAFETY: `name` is a NUL-terminated UTF-16 string allocated by the shell.
+        let actual = unsafe { name.to_string() }.unwrap();
+        // SAFETY: allocated by shell with `CoTaskMemAlloc`.
+        unsafe { CoTaskMemFree(Some(name.0.cast_const().cast())) };
+        assert!(
+            actual.eq_ignore_ascii_case(&expected),
+            "expected {expected}, got {actual}"
+        );
+
+        let array =
+            crate::proxy::shell_item_array_from_paths(std::slice::from_ref(&expected)).unwrap();
+        // SAFETY: valid `IShellItemArray`.
+        assert_eq!(unsafe { array.GetCount() }.unwrap(), 1);
+        // SAFETY: index 0 is within bounds.
+        let arr_item = unsafe { array.GetItemAt(0) }.unwrap();
+        // SAFETY: valid `IShellItem`; returned buffer freed via `CoTaskMemFree`.
+        let arr_name = unsafe { arr_item.GetDisplayName(SIGDN_FILESYSPATH) }.unwrap();
+        // SAFETY: `arr_name` is a NUL-terminated UTF-16 string allocated by the shell.
+        let arr_actual = unsafe { arr_name.to_string() }.unwrap();
+        // SAFETY: allocated by shell with `CoTaskMemAlloc`.
+        unsafe { CoTaskMemFree(Some(arr_name.0.cast_const().cast())) };
+        assert!(
+            arr_actual.eq_ignore_ascii_case(&expected),
+            "expected {expected}, got {arr_actual}"
+        );
+
+        if coinit.is_ok() {
+            // SAFETY: balanced with `CoInitializeEx` above.
+            unsafe { CoUninitialize() };
+        }
+    }
 }
