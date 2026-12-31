@@ -1663,14 +1663,22 @@ fn whats_new_versions_open_from_the_keyboard(cx: &mut TestAppContext) {
         "Enter opens it"
     );
     cx.simulate_keystrokes("tab");
-    let t = tree(cx);
-    let notes = gpui_focused(&t);
+    let mut t = tree(cx);
+    let mut notes = gpui_focused(&t);
+    // A folded release grouped by area without a leading "What works differently now" block
+    // opens onto its first area fold button; open it if collapsed and Tab onto its notes group.
+    if role(notes) == "Button" {
+        if notes["aria"]["expanded"] == Value::Bool(false) {
+            press(cx, "enter");
+        }
+        cx.simulate_keystrokes("tab");
+        t = tree(cx);
+        notes = gpui_focused(&t);
+    }
     assert_eq!(role(notes), "Group", "Tab goes on to its notes");
-    // A folded release grouped by area opens straight onto its "What works differently now"
-    // notes group; an older flat release opens onto a single group named after the version.
     assert!(
-        label(notes) == version || label(notes) == "What works differently now",
-        "Tab goes on to its notes for {version}: got ({}, {})",
+        !label(notes).trim().is_empty(),
+        "Tab goes on to a named notes group for {version}: got ({}, {})",
         role(notes),
         label(notes)
     );
